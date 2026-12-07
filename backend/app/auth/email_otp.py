@@ -1,0 +1,203 @@
+"""Pluggable HTTPS (port 443) Email OTP delivery providers.
+
+Render Free blocks outbound SMTP ports 25, 465, and 587, so production providers
+strictly use HTTPS APIs: Gmail REST API (port 443) or Brevo REST API (port 443).
+"""
+
+from __future__ import annotations
+
+import base64
+import logging
+from dataclasses import dataclass
+from email.message import EmailMessage
+from typing import Protocol
+
+import httpx
+
+from app.config import Settings
+
+logger = logging.getLogger("fintech_bi.email_otp")
+
+
+class EmailDeliveryError(RuntimeError):
+    """Raised when an upstream HTTPS OTP email provider fails."""
+
+
+class EmailOtpSender(Protocol):
+    """Protocol implemented by all Email OTP delivery providers."""
+
+    def send_otp(
+        self,
+        *,
+        to_email: str,
+        username: str,
+        otp_code: str,
+        expires_minutes: int,
+    ) -> str:
+        """Deliver a 1-time verification code and return a provider receipt ID."""
+
+
+def _mask_email(email: str) -> str:
+    local, _, domain = email.partition("@")
+    if len(local) <= 1:
+        return f"*@{domain}"
+    return f"{local[0]}***@{domain}"
+
+
+def _build_otp_message_text(*, username: str, otp_code: str, expires_minutes: int) -> tuple[str, str]:
+    subject = "Verify your Fintech BI Agent account (1-Time OTP)"
+    body = (
+        f"Hello {username},\n\n"
+        f"Your 1-time verification code is: {otp_code}\n\n"
+        f"This code expires in {expires_minutes} minutes and can only be used once.\n"
+        "If you did not create this account, you can safely ignore this email.\n"
+    )
+    return subject, body
+
+
+class ConsoleEmailOtpSender:
+    """Development-only OTP logger (blocked automatically in production)."""
+
+    def send_otp(
+        self,
+        *,
+        to_email: str,
+        username: str,
+        otp_code: str,
+        expires_minutes: int,
+    ) -> str:
+        masked = _mask_email(to_email)
+        banner = f"[DEV EMAIL OTP] to={masked} user={username} otp={otp_code} (expires in {expires_minutes}m)"
+        logger.warning(banner)
+        logging.getLogger("uvicorn.error").info(banner)
+        print(f"\n{banner}\n", flush=True)
+        return f"console:{masked}"
+
+
+@dataclass(frozen=True)
+class GmailRestOtpSender:
+    """Send 1-time OTPs over HTTPS port 443 using Google Cloud Console OAuth + Gmail REST API."""
+
+    sender_email: str
+    client_id: str
+    client_secret: str
+    refresh_token: str
+    timeout_s: float = 10.0
+
+    def _fetch_access_token(self, client: httpx.Client) -> str:
+        resp = client.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+                "refresh_token": self.refresh_token,
+                "grant_type": "refresh_token",
+            },
+        )
+        if resp.status_code >= 400:
+            raise EmailDeliveryError(f"Gmail OAuth token refresh failed ({resp.status_code}).")
+        token = resp.json().get("access_token")
+        if not token:
+            raise EmailDeliveryError("Gmail OAuth token response missing access_token.")
+        return str(token)
+
+    def send_otp(
+        self,
+        *,
+        to_email: str,
+        username: str,
+        otp_code: str,
+        expires_minutes: int,
+    ) -> str:
+        if not all([self.sender_email, self.client_id, self.client_secret, self.refresh_token]):
+            raise EmailDeliveryError("Gmail REST API credentials are incomplete in .env.")
+
+        subject, body = _build_otp_message_text(
+            username=username,
+            otp_code=otp_code,
+            expires_minutes=expires_minutes,
+        )
+        msg = EmailMessage()
+        msg["To"] = to_email
+        msg["From"] = self.sender_email
+        msg["Subject"] = subject
+        msg.set_content(body)
+        encoded_raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+
+        with httpx.Client(timeout=self.timeout_s, follow_redirects=False) as client:
+            access_token = self._fetch_access_token(client)
+            resp = client.post(
+                "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+                headers={"Authorization": f"Bearer {access_token}"},
+                json={"raw": encoded_raw},
+            )
+            if resp.status_code >= 400:
+                raise EmailDeliveryError(f"Gmail REST send failed ({resp.status_code}).")
+            msg_id = resp.json().get("id", "sent")
+            return f"gmail:{msg_id}"
+
+
+@dataclass(frozen=True)
+class BrevoRestOtpSender:
+    """Send 1-time OTPs over HTTPS port 443 using Brevo v3 transactional API (requires custom domain)."""
+
+    api_key: str
+    sender_email: str
+    sender_name: str = "Fintech BI Security"
+    timeout_s: float = 10.0
+
+    def send_otp(
+        self,
+        *,
+        to_email: str,
+        username: str,
+        otp_code: str,
+        expires_minutes: int,
+    ) -> str:
+        if not self.api_key or not self.sender_email:
+            raise EmailDeliveryError("Brevo API credentials (BREVO_API_KEY, BREVO_SENDER_EMAIL) are missing.")
+
+        subject, body = _build_otp_message_text(
+            username=username,
+            otp_code=otp_code,
+            expires_minutes=expires_minutes,
+        )
+        with httpx.Client(timeout=self.timeout_s, follow_redirects=False) as client:
+            resp = client.post(
+                "https://api.brevo.com/v3/smtp/email",
+                headers={
+                    "api-key": self.api_key,
+                    "Accept": "application/json",
+                },
+                json={
+                    "sender": {"name": self.sender_name, "email": self.sender_email},
+                    "to": [{"email": to_email, "name": username}],
+                    "subject": subject,
+                    "textContent": body,
+                },
+            )
+            if resp.status_code >= 400:
+                raise EmailDeliveryError(f"Brevo REST send failed ({resp.status_code}).")
+            msg_id = resp.json().get("messageId", "sent")
+            return f"brevo:{msg_id}"
+
+
+def get_email_otp_sender(settings: Settings) -> EmailOtpSender:
+    """Instantiate the configured EmailOtpSender from settings."""
+    if settings.email_otp_provider == "console":
+        if settings.app_env == "production":
+            raise EmailDeliveryError("ConsoleEmailOtpSender is disabled in production.")
+        return ConsoleEmailOtpSender()
+    if settings.email_otp_provider == "gmail_api":
+        return GmailRestOtpSender(
+            sender_email=settings.gmail_sender_email,
+            client_id=settings.gmail_oauth_client_id,
+            client_secret=settings.gmail_oauth_client_secret,
+            refresh_token=settings.gmail_oauth_refresh_token,
+        )
+    if settings.email_otp_provider == "brevo":
+        return BrevoRestOtpSender(
+            api_key=settings.brevo_api_key,
+            sender_email=settings.brevo_sender_email,
+        )
+    raise ValueError(f"Unsupported EMAIL_OTP_PROVIDER: {settings.email_otp_provider!r}")

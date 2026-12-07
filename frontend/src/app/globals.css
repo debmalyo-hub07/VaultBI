@@ -1,0 +1,146 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --bg-canvas: #080e1c;
+  --bg-surface: #0b1222;
+  --bg-card: #101a2f;
+  --bg-elevated: #15213a;
+  --bg-code: #070c17;
+  --border-subtle: #24324d;
+  --border-strong: #354465;
+  --text-primary: #f1f4ff;
+  --text-secondary: #cbd4eb;
+  --text-muted: #aab6d1;
+  --accent-primary: #b7c2ff;
+  --accent-primary-hover: #cad3ff;
+  --accent-primary-fg: #101a4b;
+  --accent-info: #9ed7fa;
+  --accent-success: #86dfbf;
+  --accent-warn: #ffcf90;
+  --accent-danger: #ff9faf;
+  --aurora-blue: #293d79;
+  --aurora-violet: #392958;
+  --surface-light: #718aea;
+  --series-1: #899bff;
+  --series-2: #b2a8fa;
+  --series-3: #70c2e9;
+  --series-4: #7ed3b9;
+  --series-5: #efad88;
+  --series-6: #d2b1ec;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: #cdd5e6;
+  --bg-surface: #c3cce1;
+  --bg-card: #dde4f1;
+  --bg-elevated: #d4ddf1;
+  --bg-code: #c9d3e9;
+  --border-subtle: #acbad4;
+  --border-strong: #8798b9;
+  --text-primary: #14223d;
+  --text-secondary: #293952;
+  --text-muted: #435371;
+  --accent-primary: #394eaa;
+  --accent-primary-hover: #304393;
+  --accent-primary-fg: #f2f4ff;
+  --accent-info: #254d8b;
+  --accent-success: #185a46;
+  --accent-warn: #773c06;
+  --accent-danger: #99233f;
+  --aurora-blue: #b6cbf4;
+  --aurora-violet: #dcd1f1;
+  --surface-light: #edf1ff;
+  --series-1: #4b5eb8;
+  --series-2: #6852a7;
+  --series-3: #246c91;
+  --series-4: #23765f;
+  --series-5: #954d30;
+  --series-6: #843f81;
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+}
+
+.font-mono {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.aurora-surface {
+  background:
+    radial-gradient(ellipse 58% 20rem at 22% 0%, var(--aurora-blue), transparent),
+    radial-gradient(ellipse 45% 18rem at 85% 0%, var(--aurora-violet), transparent),
+    var(--bg-canvas);
+}
+
+.surface-light {
+  box-shadow: inset 0 1px color-mix(in srgb, var(--surface-light) 42%, transparent);
+}
+
+.aurora-composer:focus-within {
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 24px color-mix(in srgb, var(--accent-primary) 18%, transparent),
+    inset 0 1px color-mix(in srgb, var(--surface-light) 54%, transparent);
+}
+
+.status-success {
+  color: var(--accent-success);
+  background-color: color-mix(in srgb, var(--accent-success) 12%, transparent);
+}
+
+.brand-mark {
+  filter: drop-shadow(0 0 .28rem color-mix(in srgb, var(--accent-primary) 35%, transparent));
+}
+
+:where(button, a, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .aurora-composer { transition: border-color 140ms ease-out, box-shadow 190ms ease-out; }
+  .press-feedback { transition: scale 140ms ease-out, background-color 150ms ease-out; }
+  .press-feedback:active:not(:disabled) { scale: .97; }
+  .brand-mark { transition: transform 200ms ease-out, filter 200ms ease-out; }
+  a:is(:hover, :focus-visible) .brand-mark { transform: translateY(-2px); }
+  .motion-chart { animation: chart-appear 270ms cubic-bezier(.19,.75,.28,1) both; transform-origin: 50% 100%; }
+  .motion-sample-bar { animation: sample-bar-appear 300ms cubic-bezier(.19,.75,.28,1) both; transform-origin: left; }
+  .motion-result { animation: result-appear 240ms cubic-bezier(.19,.75,.28,1) both; }
+  .receipt-dialog[open] { animation: receipt-appear 225ms cubic-bezier(.19,.75,.28,1) both; }
+}
+
+@keyframes chart-appear {
+  from { scale: 1 .96; opacity: .65; }
+  to { scale: 1 1; opacity: 1; }
+}
+
+@keyframes sample-bar-appear {
+  from { scale: .76 1; }
+  to { scale: 1 1; }
+}
+
+@keyframes result-appear {
+  from { translate: 0 5px; opacity: .7; }
+  to { translate: 0 0; opacity: 1; }
+}
+
+@keyframes receipt-appear {
+  from { translate: 16px 0; opacity: .8; }
+  to { translate: 0 0; opacity: 1; }
+}
+
+.grid-backdrop {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--border-subtle) 45%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--border-subtle) 45%, transparent) 1px, transparent 1px);
+  background-size: 40px 40px;
+}

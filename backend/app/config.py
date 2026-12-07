@@ -1,0 +1,124 @@
+"""Application configuration loaded cleanly from environment variables."""
+
+from __future__ import annotations
+
+import os
+import uuid
+from dataclasses import dataclass
+
+from app.environment import load_project_environment
+
+load_project_environment()
+
+_DEV_JWT_PLACEHOLDER = "dev-only-change-this-jwt-secret-32chars-min"
+_DEV_OTP_PLACEHOLDER = "dev-only-change-this-otp-secret-32chars-min"
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Runtime settings for Auth, OTP delivery, and Neon database connections."""
+
+    app_env: str
+    default_tenant_id: uuid.UUID
+    jwt_secret_key: str
+    otp_hmac_secret: str
+    access_token_ttl_minutes: int
+    refresh_token_ttl_days: int
+    otp_ttl_minutes: int
+    otp_max_attempts: int
+    otp_resend_cooldown_seconds: int
+    cookie_secure: bool
+    email_otp_provider: str
+    gmail_sender_email: str
+    gmail_oauth_client_id: str
+    gmail_oauth_client_secret: str
+    gmail_oauth_refresh_token: str
+    brevo_api_key: str
+    brevo_sender_email: str
+    llm_mode: str = "off"
+    llm_synthetic_tenants: frozenset[uuid.UUID] = frozenset()
+    llm_timeout_seconds: float = 12.0
+    groq_api_key: str = ""
+    groq_sql_model: str = "openai/gpt-oss-120b"
+    max_query_rows: int = 500
+    statement_timeout_ms: int = 8000
+    max_explain_cost: float = 50000.0
+    max_plan_rows: int = 25000
+    cors_origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
+    session_idle_timeout_minutes: int = 30
+    groq_sql_alternate_model: str = ""
+
+    def __post_init__(self) -> None:
+        if self.llm_mode not in ("off", "synthetic_pilot"):
+            raise ValueError("LLM_MODE must be off or synthetic_pilot.")
+        if not 0 < self.llm_timeout_seconds <= 30:
+            raise ValueError("LLM_TIMEOUT_SECONDS must be greater than zero and at most 30.")
+        if not 1 <= self.access_token_ttl_minutes <= 15:
+            raise ValueError("ACCESS_TOKEN_TTL_MINUTES must be between 1 and 15.")
+        if not 1 <= self.refresh_token_ttl_days <= 7:
+            raise ValueError("REFRESH_TOKEN_TTL_DAYS must be between 1 and 7.")
+        if not 1 <= self.session_idle_timeout_minutes <= 60:
+            raise ValueError("SESSION_IDLE_TIMEOUT_MINUTES must be between 1 and 60.")
+
+
+def get_settings() -> Settings:
+    """Build validated runtime settings from environment variables."""
+    app_env = os.getenv("APP_ENV", "development").strip().lower() or "development"
+    jwt_secret = os.getenv("JWT_SECRET_KEY", _DEV_JWT_PLACEHOLDER).strip()
+    otp_secret = os.getenv("OTP_HMAC_SECRET", _DEV_OTP_PLACEHOLDER).strip()
+    provider = os.getenv("EMAIL_OTP_PROVIDER", "console").strip().lower() or "console"
+
+    if app_env == "production":
+        if jwt_secret == _DEV_JWT_PLACEHOLDER or len(jwt_secret) < 32:
+            raise RuntimeError("Production requires a strong 32+ char JWT_SECRET_KEY.")
+        if otp_secret == _DEV_OTP_PLACEHOLDER or len(otp_secret) < 32:
+            raise RuntimeError("Production requires a strong 32+ char OTP_HMAC_SECRET.")
+        if provider == "console":
+            raise RuntimeError("EMAIL_OTP_PROVIDER=console is forbidden in production.")
+
+    cookie_secure_raw = os.getenv("COOKIE_SECURE", "").strip().lower()
+    if cookie_secure_raw:
+        cookie_secure = cookie_secure_raw in ("1", "true", "yes")
+    else:
+        cookie_secure = app_env == "production"
+
+    tenant_raw = os.getenv("DEFAULT_TENANT_ID", "11111111-1111-4111-8111-111111111111").strip()
+    return Settings(
+        app_env=app_env,
+        default_tenant_id=uuid.UUID(tenant_raw),
+        jwt_secret_key=jwt_secret,
+        otp_hmac_secret=otp_secret,
+        access_token_ttl_minutes=int(os.getenv("ACCESS_TOKEN_TTL_MINUTES", "15")),
+        refresh_token_ttl_days=int(os.getenv("REFRESH_TOKEN_TTL_DAYS", "7")),
+        otp_ttl_minutes=int(os.getenv("OTP_TTL_MINUTES", "10")),
+        otp_max_attempts=int(os.getenv("OTP_MAX_ATTEMPTS", "5")),
+        otp_resend_cooldown_seconds=int(os.getenv("OTP_RESEND_COOLDOWN_SECONDS", "60")),
+        cookie_secure=cookie_secure,
+        email_otp_provider=provider,
+        gmail_sender_email=os.getenv("GMAIL_SENDER_EMAIL", "").strip(),
+        gmail_oauth_client_id=os.getenv("GMAIL_OAUTH_CLIENT_ID", "").strip(),
+        gmail_oauth_client_secret=os.getenv("GMAIL_OAUTH_CLIENT_SECRET", "").strip(),
+        gmail_oauth_refresh_token=os.getenv("GMAIL_OAUTH_REFRESH_TOKEN", "").strip(),
+        brevo_api_key=os.getenv("BREVO_API_KEY", "").strip(),
+        brevo_sender_email=os.getenv("BREVO_SENDER_EMAIL", "").strip(),
+        llm_mode=os.getenv("LLM_MODE", "off").strip().lower(),
+        llm_synthetic_tenants=frozenset(
+            uuid.UUID(tenant.strip())
+            for tenant in os.getenv("LLM_SYNTHETIC_TENANTS", "").split(",")
+            if tenant.strip()
+        ),
+        llm_timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "12.0")),
+        groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
+        groq_sql_model=os.getenv("GROQ_SQL_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b",
+        groq_sql_alternate_model=os.getenv("GROQ_SQL_ALTERNATE_MODEL", "").strip(),
+        max_query_rows=int(os.getenv("MAX_QUERY_ROWS", "500")),
+        statement_timeout_ms=int(os.getenv("STATEMENT_TIMEOUT_MS", "8000")),
+        max_explain_cost=float(os.getenv("MAX_EXPLAIN_COST", "50000")),
+        max_plan_rows=int(os.getenv("MAX_PLAN_ROWS", "25000")),
+        cors_origins=tuple(
+            origin.strip()
+            for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
+            if origin.strip()
+        ),
+        session_idle_timeout_minutes=int(os.getenv("SESSION_IDLE_TIMEOUT_MINUTES", "30")),
+    )

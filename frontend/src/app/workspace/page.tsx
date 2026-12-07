@@ -1,0 +1,27 @@
+import { redirect } from "next/navigation";
+import { BackendReconnectCard } from "@/components/auth/BackendReconnectCard";
+import { WorkspaceShell } from "@/components/layout/WorkspaceShell";
+import { resolvePortalSession } from "@/lib/server-session";
+
+export const dynamic = "force-dynamic";
+
+export default async function WorkspacePage() {
+  const session = await resolvePortalSession("user");
+
+  if (session.status === "backend_unavailable") {
+    return <BackendReconnectCard portalLabel="User Workspace" homeHref="/" />;
+  }
+
+  if (session.status === "unauthenticated") {
+    if (session.refresh_available) redirect("/api/session/restore?page=/workspace");
+    redirect("/login");
+  }
+
+  return (
+    <WorkspaceShell
+      username={session.user.username}
+      capabilities={session.capabilities}
+      apiBase="/api/proxy"
+    />
+  );
+}

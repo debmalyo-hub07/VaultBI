@@ -1,0 +1,142 @@
+"""Neon PostgreSQL 18 connection helpers (direct for DDL, pooler with prepare_threshold=None)."""
+
+from __future__ import annotations
+
+import os
+import uuid
+from contextlib import contextmanager
+from typing import Iterator
+
+import psycopg
+
+from app.environment import load_project_environment
+
+load_project_environment()
+
+DEFAULT_SEARCH_PATH = "bi_views, fintech_core, public"
+BI_SEARCH_PATH = "bi_views, public"
+
+
+class ActorPermissionChanged(Exception):
+    """The authenticated account no longer has the role used for this operation."""
+
+
+def lock_current_actor(conn: psycopg.Connection, tenant_id: uuid.UUID, user_id: uuid.UUID, user_role: str) -> None:
+    user = conn.execute(
+        """
+        SELECT 1 FROM auth_core.users
+        WHERE user_id = %s AND tenant_id = %s AND role = %s AND is_active AND is_verified
+        FOR SHARE
+        """,
+        (user_id, tenant_id, user_role),
+    ).fetchone()
+    if user is None:
+        raise ActorPermissionChanged("Your access changed. Reload the workspace and try again.")
+
+
+def get_direct_database_url() -> str:
+    """Return DATABASE_URL_DIRECT (non-pooler) required for DDL and migrations."""
+    url = os.getenv("DATABASE_URL_DIRECT", "").strip()
+    if not url:
+        raise RuntimeError(
+            "DATABASE_URL_DIRECT is not set. Configure it in .env with your Neon direct connection string."
+        )
+    return url
+
+
+def get_pooler_database_url() -> str:
+    """Return DATABASE_URL_POOLER (or fallback to DATABASE_URL_DIRECT if pooler unset)."""
+    url = os.getenv("DATABASE_URL_POOLER", "").strip() or os.getenv("DATABASE_URL_DIRECT", "").strip()
+    if not url:
+        raise RuntimeError(
+            "DATABASE_URL_POOLER / DATABASE_URL_DIRECT is not set. Configure .env first."
+        )
+    return url
+
+
+def set_search_path(
+    conn: psycopg.Connection,
+    search_path: str = DEFAULT_SEARCH_PATH,
+    *,
+    local: bool = True,
+) -> None:
+    """Bind search_path (transaction-locally by default for PgBouncer -pooler safety)."""
+    conn.execute("SELECT set_config('search_path', %s, %s)", (search_path, local))
+
+
+@contextmanager
+def connect_direct(*, autocommit: bool = False) -> Iterator[psycopg.Connection]:
+    """Open a direct PostgreSQL connection (suitable for migrations & role administration)."""
+    with psycopg.connect(get_direct_database_url(), autocommit=autocommit) as conn:
+        set_search_path(conn, DEFAULT_SEARCH_PATH, local=False)
+        if not autocommit:
+            conn.commit()
+        yield conn
+
+
+@contextmanager
+def connect_pooler(*, autocommit: bool = False) -> Iterator[psycopg.Connection]:
+    """Open a Neon PgBouncer-compatible connection (prepare_threshold=None disables prepared statements)."""
+    with psycopg.connect(
+        get_pooler_database_url(),
+        autocommit=autocommit,
+        prepare_threshold=None,
+    ) as conn:
+        set_search_path(conn, DEFAULT_SEARCH_PATH, local=False)
+        if not autocommit:
+            conn.commit()
+        yield conn
+
+
+@contextmanager
+def connect_runtime() -> Iterator[psycopg.Connection]:
+    """Connect the API with a database login that has only application privileges."""
+    url = os.getenv("DATABASE_URL_RUNTIME", "").strip()
+    if not url:
+        raise RuntimeError("DATABASE_URL_RUNTIME must use a dedicated VaultBI API login.")
+    with psycopg.connect(url, prepare_threshold=None) as conn:
+        allowed = conn.execute(
+            """
+            SELECT NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
+                AND pg_has_role(current_user, 'vaultbi_api', 'USAGE')
+                AND NOT pg_has_role(current_user, 'ledger_owner', 'MEMBER')
+                AND NOT pg_has_role(current_user, 'bi_view_owner', 'MEMBER')
+                AND NOT has_schema_privilege(current_user, 'secure_vault', 'USAGE')
+                AND NOT has_schema_privilege(current_user, 'raw_staging', 'USAGE')
+            FROM pg_roles WHERE rolname = current_user
+            """
+        ).fetchone()
+        if not allowed or not allowed[0]:
+            raise RuntimeError("The VaultBI API database login is missing its runtime role or has owner privileges.")
+        conn.commit()
+        yield conn
+
+
+@contextmanager
+def actor_transaction(
+    conn: psycopg.Connection, tenant_id: uuid.UUID, user_id: uuid.UUID, user_role: str,
+) -> Iterator[None]:
+    """Scope application records to an authenticated actor for one transaction."""
+    with conn.transaction():
+        lock_current_actor(conn, tenant_id, user_id, user_role)
+        set_actor_context(conn, tenant_id, user_id, user_role)
+        yield
+
+
+def set_actor_context(conn: psycopg.Connection, tenant_id: uuid.UUID, user_id: uuid.UUID, user_role: str) -> None:
+    conn.execute(
+        "SELECT set_config('app.tenant_id', %s, true), set_config('app.user_id', %s, true), "
+        "set_config('app.user_role', %s, true)",
+        (str(tenant_id), str(user_id), user_role),
+    )
+
+
+def set_tenant_context(conn: psycopg.Connection, tenant_id: str | uuid.UUID) -> None:
+    """Bind app.tenant_id transaction-locally (is_local=true) for FORCE RLS InitPlan evaluation."""
+    normalized = str(uuid.UUID(str(tenant_id)))
+    conn.execute("SELECT set_config('app.tenant_id', %s, true)", (normalized,))
+
+
+def clear_tenant_context(conn: psycopg.Connection) -> None:
+    """Clear app.tenant_id transaction-locally so fail-closed RLS returns zero rows."""
+    conn.execute("SELECT set_config('app.tenant_id', '', true)")
