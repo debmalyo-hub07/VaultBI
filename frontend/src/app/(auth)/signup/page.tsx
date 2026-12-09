@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Loader2 } from "lucide-react";
 import { AuthPortalShell } from "@/components/auth/AuthPortalShell";
+import { PasswordField } from "@/components/auth/PasswordField";
 import { ApiClientError, fetchSession, signupAccount } from "@/lib/api-client";
 
 export default function SignupPage() {
@@ -35,7 +36,7 @@ export default function SignupPage() {
       const cleanEmail = email.trim();
       const res = await signupAccount({ username: username.trim(), email: cleanEmail, password });
       const delivery = res.otp_delivery ? `&delivery=${encodeURIComponent(res.otp_delivery)}` : "";
-      router.push(`/verify-otp?email=${encodeURIComponent(cleanEmail)}${delivery}`);
+      router.push(`/verify-otp?ref=${encodeURIComponent(res.verification_ref)}${delivery}`);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Unable to create account.");
     } finally {
@@ -59,10 +60,10 @@ export default function SignupPage() {
             type="text"
             required
             minLength={3}
+            autoComplete="username"
             maxLength={64}
             value={username}
             onChange={(e) => setUsername(e.target.value)}
-            placeholder="alex_treasury"
             className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm outline-none transition focus:border-[var(--accent-primary)]"
           />
         </div>
@@ -74,10 +75,10 @@ export default function SignupPage() {
           <input
             id="email"
             type="email"
+            autoComplete="email"
             required
             value={email}
             onChange={(e) => setEmail(e.target.value)}
-            placeholder="name@company.com"
             className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm outline-none transition focus:border-[var(--accent-primary)]"
           />
         </div>
@@ -86,20 +87,19 @@ export default function SignupPage() {
           <label htmlFor="password" className="text-xs font-medium text-[var(--text-secondary)]">
             Password (min 10 characters)
           </label>
-          <input
+          <PasswordField
             id="password"
-            type="password"
             required
+            maxLength={128}
             minLength={10}
+            autoComplete="new-password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder="Strong passphrase"
-            className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm outline-none transition focus:border-[var(--accent-primary)]"
           />
         </div>
 
         {error && (
-          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-[var(--accent-danger)]">
+          <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-[var(--accent-danger)]">
             {error}
           </div>
         )}

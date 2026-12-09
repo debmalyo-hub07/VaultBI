@@ -37,7 +37,7 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
     let detail = `Request failed (${res.status})`;
     try {
       const data = (await res.json()) as { detail?: string };
-      if (data?.detail) detail = data.detail;
+      if (typeof data?.detail === "string") detail = data.detail;
     } catch {
       // keep default status text
     }
@@ -62,20 +62,22 @@ export async function fetchSession(): Promise<SessionState> {
 }
 
 export async function signupAccount(payload: { username: string; email: string; password: string }) {
-  return jsonFetch<{ status: string; message: string; otp_delivery?: string }>(
+  return jsonFetch<{ verification_ref: string; otp_delivery?: string }>(
     "/api/proxy/auth/signup",
     { method: "POST", body: JSON.stringify(payload) },
   );
 }
 
-export async function verifyOtpCode(payload: { email: string; otp_code: string }) {
+type VerificationIdentity = { email: string } | { verification_ref: string };
+
+export async function verifyOtpCode(payload: VerificationIdentity & { otp_code: string }) {
   return jsonFetch<{ status: string }>("/api/proxy/auth/verify-otp", {
     method: "POST",
     body: JSON.stringify(payload),
   });
 }
 
-export async function resendOtpCode(payload: { email: string }) {
+export async function resendOtpCode(payload: VerificationIdentity) {
   return jsonFetch<{ status: string; otp_delivery?: string }>("/api/proxy/auth/resend-otp", {
     method: "POST",
     body: JSON.stringify(payload),
@@ -227,6 +229,72 @@ export async function logoutAdminAccount() {
   });
 }
 
+export interface AccountProfile {
+  username: string;
+  email: string;
+  role: AdminUserRecord["role"];
+  display_name: string | null;
+  is_verified: boolean;
+}
+
+function profileUrl(admin: boolean) {
+  return admin ? "/api/admin/auth/admin/profile" : "/api/proxy/auth/profile";
+}
+
+export function fetchAccountProfile(admin: boolean) {
+  return jsonFetch<AccountProfile>(profileUrl(admin), { cache: "no-store" });
+}
+
+export function saveAccountProfile(admin: boolean, displayName: string) {
+  return jsonFetch<AccountProfile>(profileUrl(admin), {
+    method: "PATCH", body: JSON.stringify({ display_name: displayName }),
+  });
+}
+
+export interface AdminInvitation {
+  id: string;
+  email: string;
+  status: "pending" | "accepted" | "revoked" | "expired";
+  expires_at: string;
+  reason: string;
+}
+
+type InvitationReceipt = { id: string; status: string; development_link?: string };
+type InvitationTarget = { target_user_id: string } | { email: string; display_name?: string };
+const invitationsEndpoint = "/api/admin/admin/invitations";
+
+export async function fetchAdminInvitations() {
+  return (await jsonFetch<{ invitations: AdminInvitation[] }>(invitationsEndpoint)).invitations;
+}
+
+export function createAdminInvitation(body: InvitationTarget & { password: string; reason: string }) {
+  return jsonFetch<InvitationReceipt>(invitationsEndpoint, { method: "POST", body: JSON.stringify(body) });
+}
+
+export function manageAdminInvitation(id: string, action: "revoke" | "resend", password: string) {
+  return jsonFetch<InvitationReceipt>(`${invitationsEndpoint}/${id}/${action}`, {
+    method: "POST", body: JSON.stringify({ password }),
+  });
+}
+
+export function removeAdminAccess(userId: string, password: string) {
+  return jsonFetch<{ status: string }>(`/api/admin/admin/users/${userId}/remove-admin-access`, {
+    method: "POST", body: JSON.stringify({ password }),
+  });
+}
+
+export function fetchInvitationDetails(token: string) {
+  return jsonFetch<{ existing_account: boolean }>("/api/proxy/auth/admin-invitation/details", {
+    method: "POST", body: JSON.stringify({ token }),
+  });
+}
+
+export function acceptAdminInvitation(token: string, password: string, username?: string) {
+  return jsonFetch<{ status: string }>("/api/proxy/auth/admin-invitation/accept", {
+    method: "POST", body: JSON.stringify({ token, password, username }),
+  });
+}
+
 export async function fetchAdminUsers(): Promise<AdminUserRecord[]> {
   const res = await jsonFetch<{ users: AdminUserRecord[] }>("/api/admin/admin/users", {
     method: "GET",
@@ -243,15 +311,16 @@ export async function fetchAdminUserDashboard(userId: string): Promise<UserDashb
 export async function updateAdminUserRole(
   userId: string,
   role: "admin" | "finance_analyst" | "compliance_officer" | "executive_viewer",
+  expectedRole?: AdminUserRecord["role"],
 ) {
   return jsonFetch<{ status: string }>(`/api/admin/admin/users/${userId}/role`, {
     method: "PATCH",
-    body: JSON.stringify({ role }),
+    body: JSON.stringify({ role, expected_role: expectedRole }),
   });
 }
 
-export async function fetchAdminTelemetry(): Promise<AdminTelemetryPayload> {
-  return jsonFetch<AdminTelemetryPayload>("/api/admin/admin/telemetry", { method: "GET" });
+export async function fetchAdminTelemetry(signal?: AbortSignal): Promise<AdminTelemetryPayload> {
+  return jsonFetch<AdminTelemetryPayload>("/api/admin/admin/telemetry", { method: "GET", signal });
 }
 
 export async function fetchAdminModelCapabilities(): Promise<ModelCapabilitiesPayload> {

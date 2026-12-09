@@ -26,6 +26,7 @@ def lock_current_actor(conn: psycopg.Connection, tenant_id: uuid.UUID, user_id: 
         """
         SELECT 1 FROM auth_core.users
         WHERE user_id = %s AND tenant_id = %s AND role = %s AND is_active AND is_verified
+          AND (role <> 'admin' OR admin_allowed)
         FOR SHARE
         """,
         (user_id, tenant_id, user_role),

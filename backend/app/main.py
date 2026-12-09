@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.admin_studio_routes import router as admin_studio_router
 from app.api.auth_routes import router as auth_router
 from app.api.chat_routes import router as chat_router
+from app.auth.service import AuthServiceError
 from app.config import get_settings
 from app.db.connection import ActorPermissionChanged, connect_runtime
 
@@ -36,12 +39,26 @@ def create_app() -> FastAPI:
     def actor_access_changed(_request: Request, error: ActorPermissionChanged) -> JSONResponse:
         return JSONResponse(status_code=403, content={"detail": str(error)})
 
+    @app.exception_handler(AuthServiceError)
+    async def account_error(_request: Request, error: AuthServiceError) -> JSONResponse:
+        return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, error: RequestValidationError) -> JSONResponse:
+        if (request.url.path.startswith(("/api/v1/auth/", "/api/v1/admin/invitations"))
+                or request.url.path.endswith("/remove-admin-access")):
+            return JSONResponse(status_code=422, content={"detail": "Check the fields and try again."})
+        return await request_validation_exception_handler(request, error)
+
     @app.get("/healthz", tags=["health"])
     def healthz() -> dict[str, str]:
         with connect_runtime() as conn:
-            row = conn.execute("SELECT current_setting('server_version')").fetchone()
-        version = str(row[0]) if row else "unknown"
-        return {"status": "ok", "postgres_version": version}
+            row = conn.execute(
+                "SELECT current_setting('server_version'), to_regclass('auth_core.admin_invitations') IS NOT NULL"
+            ).fetchone()
+        if row is None or not row[1]:
+            raise HTTPException(status_code=503, detail="Account access migration 008 is required.")
+        return {"status": "ok", "postgres_version": row[0]}
 
     return app
 

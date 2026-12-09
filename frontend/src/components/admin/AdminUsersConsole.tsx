@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useState } from "react";
+import Link from "next/link";
 import { AnimatePresence, motion } from "motion/react";
 import { LayoutDashboard, Users } from "lucide-react";
 import type { AdminUserRecord } from "@/lib/types";
@@ -20,6 +21,10 @@ export function AdminUsersConsole({ adminUserId }: AdminUsersConsoleProps) {
     setSelectedUserId(userId);
     setView("dashboards");
   };
+  const handleUsersLoaded = useCallback((list: AdminUserRecord[]) => {
+    setUsers(list);
+    setSelectedUserId((prev) => prev ?? list[0]?.user_id ?? null);
+  }, []);
 
   return (
     <div className="mx-auto max-w-6xl space-y-4 p-4 sm:p-6">
@@ -59,6 +64,10 @@ export function AdminUsersConsole({ adminUserId }: AdminUsersConsoleProps) {
             <span className="relative z-10">User-Wise BI Dashboards</span>
           </button>
         </div>
+        <Link href="/admin/invitations"
+          className="rounded-xl border border-[var(--border-strong)] px-3 py-2 text-xs text-[var(--accent-primary)]">
+          Admin Invitations
+        </Link>
       </div>
 
       <AnimatePresence mode="wait">
@@ -73,10 +82,7 @@ export function AdminUsersConsole({ adminUserId }: AdminUsersConsoleProps) {
             <TeamAccessPanel
               currentAdminUserId={adminUserId}
               onInspectUser={handleInspect}
-              onUsersLoaded={(list) => {
-                setUsers(list);
-                setSelectedUserId((prev) => prev ?? list[0]?.user_id ?? null);
-              }}
+              onUsersLoaded={handleUsersLoaded}
             />
           </motion.div>
         ) : (

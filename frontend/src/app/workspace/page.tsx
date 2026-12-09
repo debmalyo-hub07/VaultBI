@@ -1,11 +1,12 @@
 import { redirect } from "next/navigation";
 import { BackendReconnectCard } from "@/components/auth/BackendReconnectCard";
 import { WorkspaceShell } from "@/components/layout/WorkspaceShell";
-import { resolvePortalSession } from "@/lib/server-session";
+import { redirectActivePortal, resolvePortalSession } from "@/lib/server-session";
 
 export const dynamic = "force-dynamic";
 
 export default async function WorkspacePage() {
+  await redirectActivePortal("admin");
   const session = await resolvePortalSession("user");
 
   if (session.status === "backend_unavailable") {

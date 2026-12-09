@@ -24,6 +24,21 @@ export function filterCookiesForPortal(
   return filtered.length > 0 ? filtered.join("; ") : null;
 }
 
+function sessionCookies(raw: string | null): string | null {
+  const browser = raw?.split(/;\s*/).find((entry) => /^vaultbi_browser=[a-f0-9-]{36}$/.test(entry));
+  return [filterCookiesForPortal(raw, "user"), filterCookiesForPortal(raw, "admin"), browser]
+    .filter(Boolean).join("; ") || null;
+}
+
+function permittedOrigin(req: NextRequest): boolean {
+  const site = req.headers.get("sec-fetch-site");
+  return req.method === "GET" || req.method === "HEAD" || !site || site === "same-origin" || site === "none";
+}
+
+function requestDenied(): Response {
+  return Response.json({ detail: "Request is outside this portal." }, { status: 403 });
+}
+
 async function requestWithSession(
   target: string, init: RequestInit, headers: Headers, portal: Portal, renew: boolean,
 ) {
@@ -37,7 +52,12 @@ async function requestWithSession(
 
   await upstream.body?.cancel();
   const retryHeaders = new Headers(headers);
-  retryHeaders.set("cookie", access.split(";", 1)[0]);
+  const refreshName = portal === "admin" ? "admin_refresh_token" : "refresh_token";
+  const cookies = headers.get("cookie")?.split(/;\s*/) ?? [];
+  const otherCookies = cookies.filter((value) => !value.startsWith(`${name}=`) && !value.startsWith(`${refreshName}=`));
+  const newRefresh = renewed.cookies.find((cookie) => cookie.startsWith(`${refreshName}=`));
+  if (newRefresh) otherCookies.push(newRefresh.split(";", 1)[0]);
+  retryHeaders.set("cookie", [access.split(";", 1)[0], ...otherCookies].join("; "));
   const retry = await fetch(target, { ...init, headers: retryHeaders, cache: "no-store" });
   return { upstream: retry, rotatedCookies: renewed.cookies };
 }
@@ -47,10 +67,18 @@ export async function forwardBackendRequest(
   pathSegments: string[],
   portal: "user" | "admin",
 ): Promise<Response> {
+  if (!permittedOrigin(req) || pathSegments.some((segment) => !/^[\w.-]+$/.test(segment) || segment === "." || segment === "..")) {
+    return requestDenied();
+  }
+  const [namespace, authPortal, authAction] = pathSegments;
+  if ((portal === "user" && (namespace === "admin" || (namespace === "auth" && authPortal === "admin"))) ||
+      (portal === "admin" && namespace === "auth" && authPortal !== "admin")) {
+    return requestDenied();
+  }
   const targetUrl = `${FASTAPI_INTERNAL_URL}/api/v1/${pathSegments.join("/")}${req.nextUrl.search}`;
 
-  const forwardHeaders = new Headers();
-  const cookieHeader = filterCookiesForPortal(req.headers.get("cookie"), portal);
+  const forwardHeaders = new Headers({ "X-VaultBI-Portal": portal });
+  const cookieHeader = sessionCookies(req.headers.get("cookie"));
   const contentType = req.headers.get("content-type");
   const accept = req.headers.get("accept");
 
@@ -64,7 +92,8 @@ export async function forwardBackendRequest(
   try {
     const { upstream, rotatedCookies } = await requestWithSession(
       targetUrl, { method, body, signal: req.signal }, forwardHeaders, portal,
-      ["chat", "bi", "admin"].includes(pathSegments[0]),
+      ["chat", "bi", "admin"].includes(namespace) || (namespace === "auth" &&
+        ["activity", "profile"].includes(authPortal === "admin" ? authAction : authPortal)),
     );
 
     const outHeaders = new Headers();
@@ -78,6 +107,7 @@ export async function forwardBackendRequest(
       const val = upstream.headers.get(key);
       if (val) outHeaders.set(key, val);
     }
+    outHeaders.set("Cache-Control", "private, no-store");
 
     const setCookies =
       typeof upstream.headers.getSetCookie === "function"
@@ -104,11 +134,12 @@ export async function streamPortalChat(
   req: NextRequest,
   portal: "user" | "admin",
 ): Promise<Response> {
+  if (!permittedOrigin(req)) return requestDenied();
   const body = await req.text();
-  const cookieHeader = filterCookiesForPortal(req.headers.get("cookie"), portal);
+  const cookieHeader = sessionCookies(req.headers.get("cookie"));
 
   try {
-    const requestHeaders = new Headers({ "Content-Type": "application/json" });
+    const requestHeaders = new Headers({ "Content-Type": "application/json", "X-VaultBI-Portal": portal });
     if (cookieHeader) requestHeaders.set("cookie", cookieHeader);
     const { upstream, rotatedCookies } = await requestWithSession(
       `${FASTAPI_INTERNAL_URL}/api/v1/chat/stream`, { method: "POST", body, signal: req.signal },

@@ -36,23 +36,28 @@ def upsert_verified_user(
         row = conn.execute(
             """
             INSERT INTO auth_core.users (
-                user_id, tenant_id, username, email, password_hash, role, is_verified, is_active, verified_at
+                user_id, tenant_id, username, email, password_hash, role, is_verified, is_active, verified_at, admin_allowed
             )
-            VALUES (%s, %s, %s, %s, %s, %s, true, true, now())
+            VALUES (%s, %s, %s, %s, %s, %s, true, true, now(), %s)
             ON CONFLICT (username_lower) DO UPDATE
                 SET email = EXCLUDED.email,
                     password_hash = EXCLUDED.password_hash,
                     role = EXCLUDED.role,
                     is_verified = true,
                     is_active = true,
+                    admin_allowed = EXCLUDED.admin_allowed,
                     verified_at = COALESCE(auth_core.users.verified_at, now())
                 WHERE auth_core.users.tenant_id = EXCLUDED.tenant_id
             RETURNING user_id
             """,
-            (uid, tenant_id, username, email.lower(), pw_hash, role),
+            (uid, tenant_id, username, email.lower(), pw_hash, role, role == "admin"),
         ).fetchone()
-    if row is None:
-        raise ValueError("The bootstrap username belongs to a different tenant.")
+        if row is None:
+            raise ValueError("The bootstrap username belongs to a different tenant.")
+        conn.execute(
+            "UPDATE auth_core.refresh_sessions SET revoked_at = now() WHERE user_id = %s AND revoked_at IS NULL",
+            (row[0],),
+        )
     return row[0]
 
 
@@ -68,7 +73,13 @@ def main(argv: list[str] | None = None) -> int:
     if not admin_pw:
         admin_pw = getpass.getpass(f"Enter password for admin '{args.username}' (min 10 chars): ")
 
-    with connect_direct() as conn:
+    with connect_direct() as conn, conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"admin-access:{settings.default_tenant_id}",))
+        if conn.execute(
+            "SELECT 1 FROM auth_core.users WHERE tenant_id = %s AND role = 'admin' AND admin_allowed LIMIT 1",
+            (settings.default_tenant_id,),
+        ).fetchone():
+            parser.error("An administrator already exists. Use Admin Invitations in the portal.")
         admin_id = upsert_verified_user(
             conn,
             username=args.username,

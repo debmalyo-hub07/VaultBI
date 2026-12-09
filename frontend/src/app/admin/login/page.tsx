@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { motion } from "motion/react";
 import { ArrowRight, Loader2 } from "lucide-react";
 import { VaultBrand } from "@/components/VaultBrand";
+import { PasswordField } from "@/components/auth/PasswordField";
 import { ApiClientError, fetchAdminSession, loginAdminAccount } from "@/lib/api-client";
 
 export default function AdminLoginPage() {
@@ -40,7 +41,7 @@ export default function AdminLoginPage() {
     setLoading(true);
     try {
       await loginAdminAccount({ identifier: identifier.trim(), password });
-      router.push("/admin");
+      window.location.replace("/admin");
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Unable to sign in to Admin Portal.");
     } finally {
@@ -107,7 +108,6 @@ export default function AdminLoginPage() {
                   autoComplete="username"
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
-                  placeholder="root_admin"
                   className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm outline-none focus:border-[var(--accent-primary)]"
                 />
               </div>
@@ -116,20 +116,18 @@ export default function AdminLoginPage() {
                 <label htmlFor="admin-pw" className="text-xs font-medium text-[var(--text-secondary)]">
                   Password
                 </label>
-                <input
+                <PasswordField
                   id="admin-pw"
-                  type="password"
                   required
+                  maxLength={128}
                   autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter admin password"
-                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm outline-none focus:border-[var(--accent-primary)]"
                 />
               </div>
 
               {error && (
-                <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-[var(--accent-danger)]">
+                <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-[var(--accent-danger)]">
                   {error}
                 </div>
               )}

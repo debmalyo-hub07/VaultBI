@@ -8,6 +8,7 @@ import "@fontsource/jetbrains-mono/500.css";
 import "@fontsource/jetbrains-mono/700.css";
 import "./globals.css";
 import { ThemeProvider } from "@/components/theme-provider";
+import { RestorePageSession } from "@/components/auth/SessionActivity";
 
 export const metadata: Metadata = {
   title: "VaultBI — Audited Fintech Payment & Ledger Intelligence",
@@ -24,7 +25,7 @@ export default function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <body className="min-h-screen antialiased selection:bg-[var(--accent-primary)] selection:text-[var(--accent-primary-fg)]">
-        <ThemeProvider>{children}</ThemeProvider>
+        <ThemeProvider><RestorePageSession />{children}</ThemeProvider>
       </body>
     </html>
   );
