@@ -287,18 +287,65 @@ export interface GoldenSqlRecord {
 
 export interface ModelMemoryThread {
   thread_id: string;
-  user_id: string;
-  username: string;
   user_role: string;
-  title: string;
-  active_artifact: AnalysisContext;
+  context_generation: number;
   created_at: string;
   updated_at: string;
-  recent_messages: Array<{
-    message_id: string;
-    role: string;
-    content: string;
-    status: string;
-    created_at: string;
-  }>;
+  turn_count: number;
+  latest_status: string | null;
+}
+
+export type StudioRole = AdminUserRecord["role"];
+
+export interface StudioFixture {
+  id: string;
+  name: string;
+  view: string;
+  question: string;
+  matching_terms: string;
+  instruction: string;
+  template: string;
+  allowed_roles: StudioRole[];
+  expected_minor: number;
+  date_range: string;
+  currency: string;
+}
+
+export interface StudioSourceInput {
+  title: string;
+  publisher: string;
+  source_url: string;
+  edition: string;
+  permitted_use: string;
+  verified_on: string;
+  supports: string;
+}
+
+export type StudioSource = StudioSourceInput & { source_id: string };
+
+export interface StudioDraft {
+  title: string;
+  question_pattern: string;
+  instruction: string;
+  feedback: string;
+  fixture_id: string;
+  sql_template: string;
+  allowed_roles: StudioRole[];
+  source_id: string | null;
+}
+
+export interface StudioEvaluation {
+  passed: boolean;
+  roles: Array<{ role: StudioRole; selected: boolean; view_permitted: boolean; result: string }>;
+  cases: Array<{ name: string; expected_minor: number; actual_minor: number | null; result: string }>;
+}
+
+export interface StudioGuidance extends StudioDraft {
+  guidance_id: string;
+  revision: number;
+  state: "draft" | "evaluated" | "published" | "retired";
+  evaluation: StudioEvaluation | null;
+  evaluated_at: string | null;
+  published_at: string | null;
+  updated_at: string;
 }

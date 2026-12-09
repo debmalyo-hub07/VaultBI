@@ -11,6 +11,11 @@ import type {
   OverviewResponse,
   ProviderHealth,
   SessionState,
+  StudioDraft,
+  StudioFixture,
+  StudioGuidance,
+  StudioSource,
+  StudioSourceInput,
   ThreadSummary,
   UserDashboardPayload,
 } from "./types";
@@ -387,6 +392,38 @@ export async function fetchAdminModelMemory(): Promise<ModelMemoryThread[]> {
     method: "GET",
   });
   return res.threads;
+}
+
+const studioRoot = "/api/admin/admin/model";
+
+export function fetchStudioGuidance(signal?: AbortSignal) {
+  return jsonFetch<{ guidance: StudioGuidance[]; fixtures: StudioFixture[] }>(`${studioRoot}/guidance`, { signal });
+}
+
+export async function saveStudioGuidance(draft: StudioDraft, previous?: StudioGuidance): Promise<StudioGuidance> {
+  const path = previous ? `/${previous.guidance_id}` : "";
+  const body = previous ? { ...draft, revision: previous.revision } : draft;
+  const data = await jsonFetch<{ guidance: StudioGuidance }>(`${studioRoot}/guidance${path}`, {
+    method: previous ? "PATCH" : "POST",
+    body: JSON.stringify(body),
+  });
+  return data.guidance;
+}
+
+export async function transitionStudioGuidance(record: StudioGuidance, action: "evaluate" | "publish" | "retire") {
+  const data = await jsonFetch<{ guidance: StudioGuidance }>(
+    `${studioRoot}/guidance/${record.guidance_id}/${action}`,
+    { method: "POST", body: JSON.stringify({ revision: record.revision }) },
+  );
+  return data.guidance;
+}
+
+export async function fetchStudioSources(signal?: AbortSignal): Promise<StudioSource[]> {
+  return (await jsonFetch<{ sources: StudioSource[] }>(`${studioRoot}/sources`, { signal })).sources;
+}
+
+export function registerStudioSource(source: StudioSourceInput) {
+  return jsonFetch<{ source_id: string }>(`${studioRoot}/sources`, { method: "POST", body: JSON.stringify(source) });
 }
 
 export async function triggerAdminSync() {

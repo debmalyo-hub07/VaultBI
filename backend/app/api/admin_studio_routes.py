@@ -14,8 +14,8 @@ from app.agent.catalog import _VIEW_DOCS
 from app.agent.golden_seed import GOLDEN_EXAMPLES, _NAMESPACE, seed_golden_examples
 from app.agent.health import check_provider, provider_health, record_provider_check
 from app.agent.llm_router import FreeCloudLlmRouter
-from app.agent.memory import readable_context
 from app.api.auth_routes import get_current_admin, get_db_conn, get_settings_dep
+from app.api.studio_coaching_routes import router as studio_coaching_router
 from app.auth.email_otp import EmailDeliveryError, get_email_otp_sender
 from app.auth.rbac import ROLE_CAPABILITIES, VALID_ROLES
 from app.auth.security import generate_numeric_otp
@@ -26,6 +26,7 @@ from app.security.dlp import contains_sensitive_pii, scan_and_redact
 from app.security.pglast_gate import validate_and_normalize_sql
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin-command-studio"])
+router.include_router(studio_coaching_router)
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,98}[a-z0-9]$")
 
@@ -377,69 +378,38 @@ def admin_list_context_memory(
     admin_user: AuthenticatedUser = Depends(get_current_admin),
     conn: psycopg.Connection = Depends(get_db_conn),
 ) -> dict[str, Any]:
-    """Return redacted conversation threads, active_artifact memory JSON, and last messages."""
+    """Return context activity without conversation contents, titles, or user identities."""
     with actor_transaction(conn, admin_user.tenant_id, admin_user.user_id, admin_user.role):
-        threads = conn.execute(
+        rows = conn.execute(
             """
-            SELECT t.thread_id, t.user_id, u.username, u.role, t.title,
-                   t.active_artifact, t.created_at, t.updated_at
-            FROM agent_core.chat_threads t
-            JOIN auth_core.users u ON u.user_id = t.user_id
-            WHERE t.tenant_id = %s::uuid AND t.access_role = u.role
-            ORDER BY t.updated_at DESC
-            LIMIT 30
+            WITH recent AS (
+                SELECT t.thread_id, t.tenant_id, t.access_role, t.context_generation, t.created_at, t.updated_at
+                FROM agent_core.chat_threads t
+                JOIN auth_core.users u ON u.user_id = t.user_id AND u.tenant_id = t.tenant_id
+                WHERE t.tenant_id = %s AND t.access_role = u.role AND u.is_active AND u.is_verified
+                ORDER BY t.updated_at DESC, t.thread_id
+                LIMIT 30
+            )
+            SELECT r.thread_id, r.access_role, r.context_generation, r.created_at, r.updated_at,
+                   counts.turn_count, latest.status
+            FROM recent r
+            LEFT JOIN LATERAL (
+                SELECT count(*) AS turn_count FROM agent_core.chat_messages m
+                WHERE m.thread_id = r.thread_id AND m.tenant_id = r.tenant_id
+                  AND m.context_generation = r.context_generation AND m.role = 'user'
+            ) counts ON true
+            LEFT JOIN LATERAL (
+                SELECT m.status FROM agent_core.chat_messages m
+                WHERE m.thread_id = r.thread_id AND m.tenant_id = r.tenant_id
+                  AND m.context_generation = r.context_generation
+                ORDER BY m.created_at DESC, m.message_id DESC LIMIT 1
+            ) latest ON true
+            ORDER BY r.updated_at DESC, r.thread_id
             """,
-            (str(admin_user.tenant_id),),
+            (admin_user.tenant_id,),
         ).fetchall()
-
-        thread_ids = [str(r[0]) for r in threads]
-        msgs_by_thread: dict[str, list[dict[str, Any]]] = {tid: [] for tid in thread_ids}
-        if thread_ids:
-            msg_rows = conn.execute(
-                """
-                SELECT m.thread_id, m.message_id, m.role, m.content_redacted, m.status, m.created_at
-                FROM agent_core.chat_messages m
-                JOIN agent_core.chat_threads t ON t.thread_id = m.thread_id AND t.tenant_id = m.tenant_id
-                WHERE m.tenant_id = %s::uuid AND m.thread_id = ANY(%s::uuid[])
-                  AND m.context_generation = t.context_generation
-                  AND ((m.role = 'user' AND m.status = 'completed')
-                    OR (m.role = 'assistant' AND m.status = 'clarification_required'))
-                ORDER BY m.created_at DESC, m.message_id DESC
-                LIMIT 180
-                """,
-                (str(admin_user.tenant_id), thread_ids),
-            ).fetchall()
-            for m in msg_rows:
-                tid = str(m[0])
-                if tid in msgs_by_thread and len(msgs_by_thread[tid]) < 6:
-                    msgs_by_thread[tid].append(
-                        {
-                            "message_id": str(m[1]),
-                            "role": m[2],
-                            "content": m[3],
-                            "status": m[4],
-                            "created_at": m[5].isoformat(),
-                        }
-                    )
-            for tid in msgs_by_thread:
-                msgs_by_thread[tid].reverse()
-
-    return {
-        "threads": [
-            {
-                "thread_id": str(t[0]),
-                "user_id": str(t[1]),
-                "username": t[2],
-                "user_role": t[3],
-                "title": t[4],
-                "active_artifact": readable_context(t[5] or {}, t[3]),
-                "created_at": t[6].isoformat(),
-                "updated_at": t[7].isoformat(),
-                "recent_messages": msgs_by_thread.get(str(t[0]), []),
-            }
-            for t in threads
-        ]
-    }
+    keys = ("thread_id", "user_role", "context_generation", "created_at", "updated_at", "turn_count", "latest_status")
+    return {"threads": [dict(zip(keys, row, strict=True)) for row in rows]}
 
 
 @router.post("/ingestion/sync", include_in_schema=False)
