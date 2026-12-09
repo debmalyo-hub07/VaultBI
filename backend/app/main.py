@@ -46,7 +46,8 @@ def create_app() -> FastAPI:
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, error: RequestValidationError) -> JSONResponse:
         if (request.url.path.startswith(("/api/v1/auth/", "/api/v1/admin/invitations"))
-                or request.url.path.endswith("/remove-admin-access")):
+                or request.url.path.endswith("/remove-admin-access")
+                or request.url.path.startswith(("/api/v1/admin/model/guidance", "/api/v1/admin/model/sources"))):
             return JSONResponse(status_code=422, content={"detail": "Check the fields and try again."})
         return await request_validation_exception_handler(request, error)
 
@@ -54,10 +55,13 @@ def create_app() -> FastAPI:
     def healthz() -> dict[str, str]:
         with connect_runtime() as conn:
             row = conn.execute(
-                "SELECT current_setting('server_version'), to_regclass('auth_core.admin_invitations') IS NOT NULL"
+                """SELECT current_setting('server_version'), to_regclass('auth_core.admin_invitations') IS NOT NULL,
+                   to_regclass('agent_core.studio_published_guidance') IS NOT NULL"""
             ).fetchone()
         if row is None or not row[1]:
             raise HTTPException(status_code=503, detail="Account access migration 008 is required.")
+        if not row[2]:
+            raise HTTPException(status_code=503, detail="Model Studio migration 009 is required.")
         return {"status": "ok", "postgres_version": row[0]}
 
     return app

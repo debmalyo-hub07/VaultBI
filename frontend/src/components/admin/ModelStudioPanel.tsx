@@ -7,11 +7,12 @@ import {
   CheckCircle2,
   Cpu,
   Database,
+  FlaskConical,
   History,
+  Library,
   Plus,
   RefreshCw,
   Search,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import {
@@ -30,19 +31,21 @@ import type {
   ModelMemoryThread,
   ProviderHealth,
 } from "@/lib/types";
+import { StudioCoaching } from "./StudioCoaching";
+import { StudioSources } from "./StudioSources";
 
-type StudioTab = "training" | "memory" | "capabilities";
+type StudioTab = "coaching" | "training" | "sources" | "memory" | "capabilities";
 
 const ALL_ROLES = ["admin", "finance_analyst", "compliance_officer", "executive_viewer"];
 const HEALTH_LABELS: Record<ProviderHealth["state"], string> = {
   not_configured: "Not configured",
-  configured: "Configured",
-  verified: "Verified",
+  configured: "Configured · check pending",
+  verified: "Synthetic plan passed",
   degraded: "Degraded",
 };
 
 export function ModelStudioPanel() {
-  const [tab, setTab] = useState<StudioTab>("training");
+  const [tab, setTab] = useState<StudioTab>("coaching");
   const [capabilities, setCapabilities] = useState<ModelCapabilitiesPayload | null>(null);
   const [examples, setExamples] = useState<GoldenSqlRecord[]>([]);
   const [memoryThreads, setMemoryThreads] = useState<ModelMemoryThread[]>([]);
@@ -117,11 +120,11 @@ export function ModelStudioPanel() {
         sql_template: sqlTemplate.trim(),
         tags_text: tagsText.trim(),
       });
-      setFeedback(`Saved & AST-verified training example "${slug.trim().toLowerCase()}".`);
+      setFeedback(`Saved validated planning example "${slug.trim().toLowerCase()}".`);
       setShowEditor(false);
       await loadAll(searchQ);
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : "Failed to save training example.");
+      setError(err instanceof ApiClientError ? err.message : "Failed to save planning example.");
     } finally {
       setSavingSql(false);
     }
@@ -133,31 +136,10 @@ export function ModelStudioPanel() {
     try {
       await deleteGoldenSqlExample(targetSlug);
       setExamples((prev) => prev.filter((item) => item.slug !== targetSlug));
-      setFeedback(`Removed training example "${targetSlug}".`);
+      setFeedback(`Removed planning example "${targetSlug}".`);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to delete example.");
     }
-  };
-
-  const handlePromoteMemory = (thread: ModelMemoryThread) => {
-    const cleanSlug =
-      thread.title
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-|-$/g, "")
-        .slice(0, 48) || `promoted-${thread.thread_id.slice(0, 8)}`;
-    setSlug(cleanSlug);
-    setTitle(thread.title);
-    setQuestionPattern(thread.title);
-    const viewFromArtifact = thread.active_artifact.sources?.[0] ?? "bi_views.v_bi_txn_summary";
-    if (viewFromArtifact.startsWith("bi_views.")) {
-      setTargetView(viewFromArtifact);
-    }
-    setAllowedRoles([thread.user_role]);
-    setSqlTemplate("");
-    setTagsText("");
-    setTab("training");
-    setShowEditor(true);
   };
 
   const handleSync = async () => {
@@ -185,11 +167,12 @@ export function ModelStudioPanel() {
         <div>
           <h1 className="text-xl font-bold tracking-tight">Model Studio</h1>
           <p className="text-xs text-[var(--text-muted)]">
-            Manage planning examples, inspect saved context, and check the pilot provider and role capabilities.
+            Evaluate planning guidance, review context activity, and check the pilot provider.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        {(tab === "training" || tab === "memory" || tab === "capabilities") && <div className="flex items-center gap-2">
+          {tab === "training" && (
           <button
             type="button"
             onClick={() => void handleSync()}
@@ -199,6 +182,7 @@ export function ModelStudioPanel() {
             <Database className={`h-3.5 w-3.5 ${syncing ? "motion-safe:animate-pulse" : ""}`} />
             <span>{syncing ? "Refreshing…" : "Refresh built-in examples"}</span>
           </button>
+          )}
           <button
             type="button"
             onClick={() => void loadAll(searchQ)}
@@ -207,15 +191,17 @@ export function ModelStudioPanel() {
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "motion-safe:animate-spin" : ""}`} />
             <span>Refresh</span>
           </button>
-        </div>
+        </div>}
       </div>
 
       {/* Subtabs */}
       <div className="inline-flex flex-wrap rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1">
         {[
-          { key: "training" as const, label: `Planning examples (${examples.length})`, icon: BookOpen },
-          { key: "memory" as const, label: `Context Memory & Threads (${memoryThreads.length})`, icon: History },
-          { key: "capabilities" as const, label: "Model Capabilities & Catalog", icon: Cpu },
+          { key: "coaching" as const, label: "Coaching & Evaluation", icon: FlaskConical },
+          { key: "training" as const, label: `Planning Examples (${examples.length})`, icon: BookOpen },
+          { key: "sources" as const, label: "Approved Sources", icon: Library },
+          { key: "memory" as const, label: "Context Metadata", icon: History },
+          { key: "capabilities" as const, label: "Provider Health", icon: Cpu },
         ].map((item) => {
           const active = tab === item.key;
           const Icon = item.icon;
@@ -242,8 +228,8 @@ export function ModelStudioPanel() {
         })}
       </div>
 
-      {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-[var(--accent-danger)]">
+      {error && tab !== "coaching" && tab !== "sources" && (
+        <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-[var(--accent-danger)]">
           {error}
         </div>
       )}
@@ -255,6 +241,8 @@ export function ModelStudioPanel() {
       )}
 
       <AnimatePresence mode="wait">
+        {tab === "coaching" && <StudioCoaching key="coaching" />}
+        {tab === "sources" && <StudioSources key="sources" />}
         {tab === "training" && (
           <motion.div
             key="training"
@@ -294,7 +282,7 @@ export function ModelStudioPanel() {
                 className="space-y-3 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-4"
               >
                 <div className="text-xs font-semibold text-[var(--text-primary)]">
-                  Curate Verified Golden SQL Example (Validated by pglast AST + DLP Gates)
+                  Add a role-validated planning example
                 </div>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <input
@@ -435,9 +423,12 @@ export function ModelStudioPanel() {
             exit={{ opacity: 0, y: -6 }}
             className="space-y-3"
           >
-            {memoryThreads.length === 0 ? (
+            <p className="text-sm text-[var(--text-secondary)]">Recent conversation activity for this workspace. Counts and status reflect each thread’s current context generation.</p>
+            {loading && !memoryThreads.length ? (
+              <p role="status" className="text-xs text-[var(--text-muted)]">Loading context activity…</p>
+            ) : memoryThreads.length === 0 ? (
               <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-6 text-center text-xs text-[var(--text-muted)]">
-                No conversation memory threads recorded yet. Run queries in Workspace or Admin Copilot to populate working memory.
+                No context activity recorded.
               </div>
             ) : (
               memoryThreads.map((t) => (
@@ -445,45 +436,14 @@ export function ModelStudioPanel() {
                   key={t.thread_id}
                   className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-3"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <div className="text-sm font-semibold text-[var(--text-primary)]">{t.title}</div>
-                      <div className="font-mono text-[11px] text-[var(--text-muted)]">
-                        {t.username} ({t.user_role}) · Updated {new Date(t.updated_at).toLocaleString()}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handlePromoteMemory(t)}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-[var(--accent-primary)] hover:bg-emerald-500/20 cursor-pointer"
-                    >
-                      <Sparkles className="h-3.5 w-3.5" />
-                      <span>Draft a SQL example</span>
-                    </button>
-                  </div>
-
-                  {Object.keys(t.active_artifact).length > 0 && (
-                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-code)] p-2.5 text-xs text-[var(--text-secondary)]">
-                      {[t.active_artifact.metric, t.active_artifact.date_range, t.active_artifact.currency]
-                        .filter(Boolean).join(" · ")}
-                    </div>
-                  )}
-
-                  {t.recent_messages.length > 0 && (
-                    <div className="space-y-1.5">
-                      {t.recent_messages.map((m) => (
-                        <div
-                          key={m.message_id}
-                          className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs"
-                        >
-                          <span className="font-mono text-[10px] uppercase text-[var(--accent-primary)]">
-                            {m.role} ({m.status}):{" "}
-                          </span>
-                          <span className="text-[var(--text-secondary)]">{m.content}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                  <div className="text-sm font-semibold capitalize">{t.user_role.replaceAll("_", " ")}</div>
+                  <dl className="grid gap-2 text-xs sm:grid-cols-3">
+                    <div><dt className="text-[var(--text-muted)]">User turns</dt><dd>{t.turn_count}</dd></div>
+                    <div><dt className="text-[var(--text-muted)]">Context generation</dt><dd>{t.context_generation}</dd></div>
+                    <div><dt className="text-[var(--text-muted)]">Latest status</dt><dd>{t.latest_status?.replaceAll("_", " ") ?? "No messages"}</dd></div>
+                    <div><dt className="text-[var(--text-muted)]">Created</dt><dd><time dateTime={t.created_at}>{new Date(t.created_at).toLocaleString()}</time></dd></div>
+                    <div><dt className="text-[var(--text-muted)]">Last activity</dt><dd><time dateTime={t.updated_at}>{new Date(t.updated_at).toLocaleString()}</time></dd></div>
+                  </dl>
                 </div>
               ))
             )}
@@ -508,6 +468,7 @@ export function ModelStudioPanel() {
               </div>
               <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
                 <div className="text-[11px] uppercase text-[var(--text-muted)]">Default model check</div>
+                <p className="mt-1 text-xs text-[var(--text-muted)]">Checks the structured plan and target view for a fixed synthetic finance question.</p>
                 <div aria-live="polite" className="mt-1 space-y-1 text-xs">
                   <div className="font-semibold">{HEALTH_LABELS[capabilities.llm_runtime.health.state]}</div>
                   {capabilities.llm_runtime.health.checked_at && (

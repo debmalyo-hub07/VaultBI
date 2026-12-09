@@ -46,6 +46,20 @@ Set `APP_PUBLIC_ORIGIN` to the frontend's external HTTPS origin, without a trail
 
 `python -m app.auth.bootstrap` is for initial operator setup on a tenant without an administrator.
 
+## Evaluate and publish Model Studio guidance
+
+Sign in as an allowlisted administrator and open **Model Studio → Coaching & Evaluation**. Choose the payment or executive aggregate reference and define the metric, date range, currency, expected output, and intended roles. Save a draft, run its evaluation, and review the role checks and expected versus actual minor-unit totals before selecting **Publish guidance**. Edits to an unpublished draft require another evaluation. To revise published guidance, copy it to a new draft and retire the earlier version when it is superseded.
+
+The evaluator uses two fixed settlement fixtures and a variation of each amount. It checks the draft SQL and role permissions locally. Published guidance can inform matching questions when the synthetic pilot provider is configured. Keep private feedback and source metadata in Studio. Under **Approved Sources**, register only references whose publisher, version, and permitted use you have reviewed. **Context Metadata** lists roles, activity counts, statuses, and timestamps.
+
+Run the isolated database checks before applying migration `009_model_studio_guidance.sql` to a synthetic pilot that already has migrations 001–008. Confirm the direct owner connection's Neon branch and database first.
+
+```bash
+psql -X -W "$vaultbi_conn" -v ON_ERROR_STOP=1 --single-transaction -f db/migrations/009_model_studio_guidance.sql
+```
+
+Restart the backend and check `/healthz`. To evaluate live planning separately, configure `GROQ_API_KEY`, `LLM_MODE=synthetic_pilot`, and `LLM_SYNTHETIC_TENANTS` privately and run the default model check under **Provider Health**. The check examines a structured plan and expected view for one fixed synthetic question. Use matching synthetic Copilot questions to evaluate end-to-end answer quality.
+
 ## Windows terminal
 
 `python -m app.cli` starts FastAPI through Uvicorn with automatic reload. The server imports `pglast` to validate PostgreSQL query syntax. If Windows Smart App Control blocks its native extension, running the command from another Windows terminal loads the same extension. Keep the native frontend with `pnpm dev:frontend` if desired, and run the backend in Codespaces or a local Linux container.

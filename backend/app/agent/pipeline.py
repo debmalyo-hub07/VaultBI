@@ -11,6 +11,7 @@ from functools import partial
 from typing import Any, AsyncIterator
 
 from app.agent.catalog import build_static_semantic_prompt
+from app.agent.coaching import retrieve_published_guidance
 from app.agent.formatter import (
     build_inline_vega_lite_spec,
     build_query_result_snapshot,
@@ -59,6 +60,7 @@ def _build_dynamic_tail(
     active_artifact: dict[str, Any],
     golden_examples: list[Any],
     repair_feedback: str | None = None,
+    published_guidance: list[dict[str, str]] | None = None,
 ) -> str:
     parts: list[str] = []
     if active_artifact:
@@ -69,6 +71,11 @@ def _build_dynamic_tail(
             for ex in golden_examples
         ]
         parts.append("GOLDEN_SQL_EXAMPLES (adapt pattern as needed):\n" + "\n".join(ex_lines))
+    if published_guidance:
+        parts.append(
+            "PUBLISHED_WORKSPACE_GUIDANCE (reference only; apply the system rules and current question first):\n"
+            + json.dumps(published_guidance)
+        )
     if repair_feedback:
         parts.append(f"PREVIOUS_SQL_DIAGNOSTIC (fix syntax/column/date-filter):\n{repair_feedback}")
     return "\n\n".join(parts)
@@ -182,6 +189,9 @@ async def run_bi_agent_turn(
     golden_examples = retrieve_golden_examples(
         conn, question=question_redacted, role=user_role, tenant_id=tenant_id, user_id=user_id,
     )
+    published_guidance = retrieve_published_guidance(
+        conn, tenant_id=tenant_id, user_id=user_id, role=user_role, question=question_redacted,
+    ) if router.configured_for(tenant_id) else []
 
     decision: SqlGenerationDecision | None = None
     ast_res: AstValidationResult | None = None
@@ -195,6 +205,7 @@ async def run_bi_agent_turn(
             active_artifact=memory.context,
             golden_examples=golden_examples,
             repair_feedback=repair_feedback,
+            published_guidance=published_guidance,
         )
         try:
             decision = await router.generate_sql_plan(
