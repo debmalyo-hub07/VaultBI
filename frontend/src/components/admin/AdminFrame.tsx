@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Activity,
@@ -10,19 +10,20 @@ import {
   ChevronLeft,
   ChevronRight,
   Cpu,
-  Home,
   LayoutDashboard,
   LogOut,
   Menu,
   Moon,
   ShieldCheck,
   Sun,
+  UserRound,
   Users,
   X,
 } from "lucide-react";
 import { logoutAdminAccount } from "@/lib/api-client";
 import { useTheme } from "@/components/theme-provider";
 import { VaultBrand } from "@/components/VaultBrand";
+import { SessionActivity } from "@/components/auth/SessionActivity";
 
 interface AdminFrameProps {
   adminUser: {
@@ -36,21 +37,26 @@ interface AdminFrameProps {
 const NAV_ITEMS = [
   { href: "/admin", label: "Command Overview", icon: LayoutDashboard, exact: true },
   { href: "/admin/copilot", label: "Admin AI Copilot", icon: Bot, exact: false },
-  { href: "/admin/users", label: "Users & Dashboards", icon: Users, exact: false },
+  { href: "/admin/users", label: "Users & Access", icon: Users, exact: false },
   { href: "/admin/model-studio", label: "Model Studio", icon: Cpu, exact: false },
   { href: "/admin/governance", label: "Governance & OTP", icon: ShieldCheck, exact: false },
 ];
 
 export function AdminFrame({ adminUser, children }: AdminFrameProps) {
   const pathname = usePathname();
-  const router = useRouter();
   const { theme, toggleTheme } = useTheme();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [logoutError, setLogoutError] = useState("");
 
   const handleLogout = async () => {
-    await logoutAdminAccount().catch(() => undefined);
-    router.push("/admin/login");
+    setLogoutError("");
+    try {
+      await logoutAdminAccount();
+      window.location.replace("/admin/login");
+    } catch {
+      setLogoutError("Sign-out failed. Try again.");
+    }
   };
 
   const renderNavLinks = (isMobile = false) => (
@@ -93,6 +99,7 @@ export function AdminFrame({ adminUser, children }: AdminFrameProps) {
 
   return (
     <div className="flex h-dvh overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      <SessionActivity admin />
       {/* Desktop Left Feature Rail */}
       <aside
         className={`hidden md:flex shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] motion-safe:transition-[width] duration-200 ${
@@ -101,7 +108,7 @@ export function AdminFrame({ adminUser, children }: AdminFrameProps) {
       >
         <div className="flex h-14 items-center justify-between border-b border-[var(--border-subtle)] px-3">
           {!collapsed && (
-            <Link href="/admin" className="flex items-center gap-2">
+            <Link href="/admin" aria-label="VaultBI Command Overview" className="flex items-center gap-2">
               <VaultBrand />
               <span className="text-xs text-[var(--text-muted)]">Admin</span>
             </Link>
@@ -117,16 +124,6 @@ export function AdminFrame({ adminUser, children }: AdminFrameProps) {
         </div>
 
         {renderNavLinks(false)}
-
-        <div className="border-t border-[var(--border-subtle)] p-2.5 space-y-1">
-          <Link
-            href="/"
-            className="flex items-center gap-3 rounded-xl px-3 py-2 text-xs text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-          >
-            <Home className="h-4 w-4 shrink-0" />
-            {!collapsed && <span>Landing Home</span>}
-          </Link>
-        </div>
       </aside>
 
       {/* Mobile Drawer */}
@@ -148,7 +145,15 @@ export function AdminFrame({ adminUser, children }: AdminFrameProps) {
               className="fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-[var(--border-strong)] bg-[var(--bg-surface)] md:hidden"
             >
               <div className="flex h-14 items-center justify-between border-b border-[var(--border-subtle)] px-4">
-                <span className="flex items-center gap-2 text-sm"><VaultBrand /> Admin</span>
+                <Link
+                  href="/admin"
+                  aria-label="VaultBI Command Overview"
+                  onClick={() => setMobileOpen(false)}
+                  className="flex items-center gap-2 text-sm"
+                >
+                  <VaultBrand />
+                  <span className="text-xs text-[var(--text-muted)]">Admin</span>
+                </Link>
                 <button
                   type="button"
                   onClick={() => setMobileOpen(false)}
@@ -179,8 +184,8 @@ export function AdminFrame({ adminUser, children }: AdminFrameProps) {
             <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
               <Activity className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
               <span className="font-medium text-[var(--text-primary)]">
-                {NAV_ITEMS.find((n) => (n.exact ? pathname === n.href : pathname.startsWith(n.href)))
-                  ?.label ?? "Admin Console"}
+                {pathname === "/admin/profile" ? "Profile" : pathname === "/admin/invitations" ? "Admin Invitations"
+                  : NAV_ITEMS.find((n) => (n.exact ? pathname === n.href : pathname.startsWith(n.href)))?.label ?? "Admin Console"}
               </span>
             </div>
           </div>
@@ -198,10 +203,16 @@ export function AdminFrame({ adminUser, children }: AdminFrameProps) {
             <span className="hidden sm:inline rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1 font-mono text-xs text-[var(--text-secondary)]">
               {adminUser.username}
             </span>
+            <Link href="/admin/profile" aria-label="Profile"
+              className="flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-2 text-xs">
+              <UserRound className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Profile</span>
+            </Link>
 
             <button
               type="button"
               onClick={() => void handleLogout()}
+              aria-label="Sign out"
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 text-xs text-[var(--text-secondary)] hover:border-rose-500/40 hover:text-[var(--accent-danger)] cursor-pointer"
             >
               <LogOut className="h-3.5 w-3.5" />
@@ -210,6 +221,7 @@ export function AdminFrame({ adminUser, children }: AdminFrameProps) {
           </div>
         </header>
 
+        {logoutError && <p role="alert" className="px-5 py-2 text-xs text-[var(--accent-danger)]">{logoutError}</p>}
         <main className="aurora-surface flex-1 overflow-y-auto">{children}</main>
       </div>
     </div>

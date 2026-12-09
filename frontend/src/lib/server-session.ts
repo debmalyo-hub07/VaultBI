@@ -1,4 +1,6 @@
-import { cookies } from "next/headers";
+import { cache } from "react";
+import { cookies, headers } from "next/headers";
+import { redirect } from "next/navigation";
 import { FASTAPI_INTERNAL_URL, refreshBackendSession } from "./portal-refresh";
 import type { SessionCapabilities } from "./types";
 
@@ -33,10 +35,13 @@ function buildCookieString(
 ): { header: string; hasRefresh: boolean } {
   const accessName = portal === "admin" ? "admin_access_token" : "access_token";
   const refreshName = portal === "admin" ? "admin_refresh_token" : "refresh_token";
-  const relevant = allCookies.filter((c) => c.name === accessName || c.name === refreshName);
-  const hasRefresh = relevant.some((c) => c.name === refreshName && Boolean(c.value));
+  const hasRefresh = allCookies.some((c) => c.name === refreshName && Boolean(c.value));
+  const hasAccess = allCookies.some((c) => c.name === accessName && Boolean(c.value));
+  const sessionNames = new Set(["access_token", "refresh_token", "admin_access_token", "admin_refresh_token"]);
   return {
-    header: relevant.map((c) => `${c.name}=${c.value}`).join("; "),
+    header: hasAccess || hasRefresh
+      ? allCookies.filter((c) => sessionNames.has(c.name)).map((c) => `${c.name}=${c.value}`).join("; ")
+      : "",
     hasRefresh,
   };
 }
@@ -48,7 +53,7 @@ export function mapCapabilities(role: string): SessionCapabilities {
   };
 }
 
-export async function resolvePortalSession(
+export const resolvePortalSession = cache(async function resolvePortalSession(
   portal: "user" | "admin", allowRefresh = false,
 ): Promise<ServerPortalSession> {
   const cookieStore = await cookies();
@@ -119,5 +124,18 @@ export async function resolvePortalSession(
     return { status: "unauthenticated", admin_exists: adminExists };
   } catch {
     return { status: "backend_unavailable", detail: "Backend service unavailable." };
+  }
+});
+
+export async function redirectActivePortal(portal: "admin" | "user") {
+  const jar = await cookies();
+  const prefix = portal === "admin" ? "admin_" : "";
+  if (!jar.has(`${prefix}access_token`) && !jar.has(`${prefix}refresh_token`)) return;
+  const destination = portal === "admin" ? "/admin" : "/workspace";
+  const session = await resolvePortalSession(portal);
+  if (session.status === "authenticated") redirect(destination);
+  if (session.status === "unauthenticated" && session.refresh_available) {
+    const current = (await headers()).get("x-vaultbi-page") ?? "/";
+    redirect(`/api/session/restore?page=${destination}&from=${encodeURIComponent(current)}`);
   }
 }

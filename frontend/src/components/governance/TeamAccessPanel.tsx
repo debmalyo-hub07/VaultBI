@@ -6,12 +6,12 @@ import { LayoutDashboard, RefreshCw } from "lucide-react";
 import { ApiClientError, fetchAdminUsers, updateAdminUserRole } from "@/lib/api-client";
 import type { AdminUserRecord } from "@/lib/types";
 
-const ASSIGNABLE_ROLES: Array<{ value: AdminUserRecord["role"]; label: string }> = [
-  { value: "executive_viewer", label: "Executive Viewer" },
-  { value: "finance_analyst", label: "Finance Analyst" },
-  { value: "compliance_officer", label: "Compliance Officer" },
-  { value: "admin", label: "Administrator" },
-];
+const ASSIGNABLE_ROLES = [
+  { value: "executive_viewer", label: "Executive Viewer", impact: "Aggregate financial views. CSV exports and approvals are unavailable." },
+  { value: "finance_analyst", label: "Finance Analyst", impact: "Settlement, transaction, and ledger views with permitted CSV exports." },
+  { value: "compliance_officer", label: "Compliance Officer", impact: "Dispute and risk views, permitted CSV exports, and approval review." },
+] as const;
+type AssignableRole = (typeof ASSIGNABLE_ROLES)[number]["value"];
 
 interface TeamAccessPanelProps {
   currentAdminUserId?: string;
@@ -28,6 +28,8 @@ export function TeamAccessPanel({
   const [loading, setLoading] = useState(true);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [draft, setDraft] = useState<{ user: AdminUserRecord; role: AssignableRole } | null>(null);
+  const [notice, setNotice] = useState("");
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
@@ -47,18 +49,22 @@ export function TeamAccessPanel({
     void loadUsers();
   }, [loadUsers]);
 
-  const handleRoleChange = async (userId: string, role: AdminUserRecord["role"]) => {
-    setSavingId(userId);
+  const handleRoleChange = async (user: AdminUserRecord, role: AssignableRole) => {
+    setSavingId(user.user_id);
     setError(null);
     try {
-      await updateAdminUserRole(userId, role);
-      setUsers((prev) => prev.map((u) => (u.user_id === userId ? { ...u, role } : u)));
+      await updateAdminUserRole(user.user_id, role, user.role);
+      setUsers((prev) => prev.map((row) => (row.user_id === user.user_id ? { ...row, role } : row)));
+      setDraft(null);
+      setNotice("Role changed. The user will need to sign in again.");
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to update role.");
     } finally {
       setSavingId(null);
     }
   };
+  const newRole = ASSIGNABLE_ROLES.find((role) => role.value === draft?.role);
+  const oldRole = ASSIGNABLE_ROLES.find((role) => role.value === draft?.user.role);
 
   return (
     <div className="mx-auto max-w-5xl space-y-5 p-4 sm:p-6">
@@ -80,10 +86,22 @@ export function TeamAccessPanel({
       </div>
 
       {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-[var(--accent-danger)]">
+        <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-[var(--accent-danger)]">
           {error}
         </div>
       )}
+      {notice && <p role="status" className="text-xs text-[var(--accent-success)]">{notice}</p>}
+      {draft && newRole && <section role="region" aria-label="Confirm role change"
+        className="space-y-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-3 text-sm">
+        <p>{draft.user.username} · {oldRole?.label} → {newRole.label}</p>
+        <p className="text-xs text-[var(--text-secondary)]">{newRole.impact} Current sessions end when you apply this change.</p>
+        <div className="flex gap-2">
+          <button type="button" disabled={savingId !== null}
+            className="rounded-lg bg-[var(--accent-primary)] px-3 py-2 text-xs text-[var(--accent-primary-fg)]"
+            onClick={() => void handleRoleChange(draft.user, draft.role)}>Apply role change</button>
+          <button type="button" disabled={savingId !== null} className="rounded-lg border px-3 py-2 text-xs" onClick={() => setDraft(null)}>Cancel</button>
+        </div>
+      </section>}
 
       <motion.div
         initial={{ opacity: 0, y: 8 }}
@@ -130,14 +148,16 @@ export function TeamAccessPanel({
                     </span>
                   </td>
                   <td className="px-4 py-3">
-                    <select
+                    {u.role === "admin" ? <span>Administrator</span> : <select
                       aria-label={`Access level for ${u.username}`}
-                      disabled={savingId === u.user_id || isSelf}
+                      disabled={savingId !== null || isSelf}
                       title={isSelf ? "Active admin cannot modify their own role" : "Assign workspace role"}
-                      value={u.role}
-                      onChange={(e) =>
-                        void handleRoleChange(u.user_id, e.target.value as AdminUserRecord["role"])
-                      }
+                      value={draft?.user.user_id === u.user_id ? draft.role : u.role}
+                      onChange={(event) => {
+                        const role = event.target.value as AssignableRole;
+                        setNotice("");
+                        setDraft(role === u.role ? null : { user: u, role });
+                      }}
                       className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs outline-none focus:border-[var(--accent-primary)] disabled:opacity-60"
                     >
                       {ASSIGNABLE_ROLES.map((r) => (
@@ -145,7 +165,7 @@ export function TeamAccessPanel({
                           {r.label}
                         </option>
                       ))}
-                    </select>
+                    </select>}
                   </td>
                   {onInspectUser && (
                     <td className="px-4 py-3">

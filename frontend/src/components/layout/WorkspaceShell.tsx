@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { AnimatePresence, motion } from "motion/react";
 import { LogOut, Menu, Moon, Sun, X } from "lucide-react";
 import {
@@ -27,6 +26,7 @@ import type {
 } from "@/lib/types";
 import { useTheme } from "@/components/theme-provider";
 import { VaultBrand } from "@/components/VaultBrand";
+import { SessionActivity } from "@/components/auth/SessionActivity";
 import { AssistantTurnCard } from "@/components/copilot/AssistantTurnCard";
 import { OverviewDashboard } from "@/components/copilot/OverviewDashboard";
 import { PromptComposer } from "@/components/copilot/PromptComposer";
@@ -50,7 +50,7 @@ export function WorkspaceShell({
   apiBase = "/api/proxy",
   embedded = false,
 }: WorkspaceShellProps) {
-  const router = useRouter();
+  const [logoutError, setLogoutError] = useState(false);
   const { theme, toggleTheme } = useTheme();
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("copilot");
@@ -370,10 +370,12 @@ export function WorkspaceShell({
   };
 
   const handleSignOut = async () => {
+    setLogoutError(false);
     try {
       await logoutAccount();
-    } finally {
-      router.push("/login");
+      window.location.replace("/login");
+    } catch {
+      setLogoutError(true);
     }
   };
 
@@ -384,6 +386,8 @@ export function WorkspaceShell({
     <div
       className={`flex ${embedded ? "h-full" : "h-dvh"} flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)] overflow-hidden`}
     >
+      {!embedded && <SessionActivity />}
+      {logoutError && <p role="alert" className="px-5 py-2 text-xs text-[var(--accent-danger)]">Sign-out failed. Try again.</p>}
       {/* Unified Header (hidden when embedded inside Admin Command Console) */}
       {!embedded && (
         <header className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 sm:flex-nowrap sm:px-6">
@@ -438,6 +442,7 @@ export function WorkspaceShell({
           <span className="hidden sm:inline-block text-xs font-medium text-[var(--text-secondary)] px-2">
             {username}
           </span>
+          <Link href="/profile" className="rounded-lg border border-[var(--border-subtle)] px-2 py-1.5 text-xs">Profile</Link>
           <button
             type="button"
             onClick={toggleTheme}

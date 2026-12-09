@@ -36,6 +36,9 @@ class EmailOtpSender(Protocol):
     ) -> str:
         """Deliver a 1-time verification code and return a provider receipt ID."""
 
+    def send_admin_invitation(self, *, to_email: str, link: str) -> None:
+        """Deliver an administrator invitation to the intended email address."""
+
 
 def _mask_email(email: str) -> str:
     local, _, domain = email.partition("@")
@@ -73,6 +76,18 @@ class ConsoleEmailOtpSender:
         print(f"\n{banner}\n", flush=True)
         return f"console:{masked}"
 
+    def send_admin_invitation(self, *, to_email: str, link: str) -> None:
+        # The authorized operator receives the development link in the UI.
+        logger.info("Administrator invitation prepared for %s", _mask_email(to_email))
+
+
+def _invitation_message(link: str) -> tuple[str, str]:
+    return (
+        "VaultBI administrator invitation",
+        f"You were invited to administer a VaultBI workspace. Open this link within 24 hours:\n\n{link}\n\n"
+        "If you did not expect this invitation, you can ignore this message.",
+    )
+
 
 @dataclass(frozen=True)
 class GmailRestOtpSender:
@@ -109,14 +124,19 @@ class GmailRestOtpSender:
         otp_code: str,
         expires_minutes: int,
     ) -> str:
-        if not all([self.sender_email, self.client_id, self.client_secret, self.refresh_token]):
-            raise EmailDeliveryError("Gmail REST API credentials are incomplete in .env.")
-
         subject, body = _build_otp_message_text(
             username=username,
             otp_code=otp_code,
             expires_minutes=expires_minutes,
         )
+        return self._send(to_email, subject, body)
+
+    def send_admin_invitation(self, *, to_email: str, link: str) -> None:
+        self._send(to_email, *_invitation_message(link))
+
+    def _send(self, to_email: str, subject: str, body: str) -> str:
+        if not all([self.sender_email, self.client_id, self.client_secret, self.refresh_token]):
+            raise EmailDeliveryError("Gmail REST API credentials are incomplete in .env.")
         msg = EmailMessage()
         msg["To"] = to_email
         msg["From"] = self.sender_email
@@ -154,14 +174,22 @@ class BrevoRestOtpSender:
         otp_code: str,
         expires_minutes: int,
     ) -> str:
-        if not self.api_key or not self.sender_email:
-            raise EmailDeliveryError("Brevo API credentials (BREVO_API_KEY, BREVO_SENDER_EMAIL) are missing.")
-
         subject, body = _build_otp_message_text(
             username=username,
             otp_code=otp_code,
             expires_minutes=expires_minutes,
         )
+        return self._send(to_email, subject, body, username)
+
+    def send_admin_invitation(self, *, to_email: str, link: str) -> None:
+        self._send(to_email, *_invitation_message(link))
+
+    def _send(self, to_email: str, subject: str, body: str, to_name: str | None = None) -> str:
+        if not self.api_key or not self.sender_email:
+            raise EmailDeliveryError("Brevo API credentials (BREVO_API_KEY, BREVO_SENDER_EMAIL) are missing.")
+        recipient = {"email": to_email}
+        if to_name:
+            recipient["name"] = to_name
         with httpx.Client(timeout=self.timeout_s, follow_redirects=False) as client:
             resp = client.post(
                 "https://api.brevo.com/v3/smtp/email",
@@ -171,7 +199,7 @@ class BrevoRestOtpSender:
                 },
                 json={
                     "sender": {"name": self.sender_name, "email": self.sender_email},
-                    "to": [{"email": to_email, "name": username}],
+                    "to": [recipient],
                     "subject": subject,
                     "textContent": body,
                 },

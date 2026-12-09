@@ -2,7 +2,7 @@ import React from "react";
 import { redirect } from "next/navigation";
 import { AdminFrame } from "@/components/admin/AdminFrame";
 import { BackendReconnectCard } from "@/components/auth/BackendReconnectCard";
-import { resolvePortalSession } from "@/lib/server-session";
+import { redirectActivePortal, resolvePortalSession } from "@/lib/server-session";
 
 export const dynamic = "force-dynamic";
 
@@ -19,6 +19,7 @@ export default async function AdminConsoleLayout({
 
   if (session.status === "unauthenticated") {
     if (session.refresh_available) redirect("/api/session/restore?page=/admin");
+    await redirectActivePortal("user");
     redirect(session.admin_exists === false ? "/admin/setup" : "/admin/login");
   }
 

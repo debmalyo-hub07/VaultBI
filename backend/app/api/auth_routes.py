@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from typing import Any, Iterator
 
 import jwt
@@ -10,14 +11,19 @@ import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, EmailStr, Field
 
+from app.auth.account_access import (
+    accept_admin_invitation, account_profile, admin_invitation_details, issue_admin_invitation,
+    list_admin_invitations, remove_admin_access, revoke_admin_invitation,
+)
 from app.auth.email_otp import EmailDeliveryError, EmailOtpSender, get_email_otp_sender
 from app.auth.rbac import AppRole, get_role_capability
-from app.auth.security import decode_access_token
+from app.auth.security import decode_access_token, hmac_sha256_hex
 from app.auth.service import (
     AuthenticatedUser,
     AuthServiceError,
     SessionTokens,
     authenticate_user,
+    email_for_verification,
     get_active_user_by_id,
     get_user_dashboard_for_admin,
     has_any_admin,
@@ -27,6 +33,7 @@ from app.auth.service import (
     refresh_user_session,
     resend_email_otp,
     signup_user,
+    touch_session,
     update_user_role,
     verify_email_otp,
 )
@@ -127,6 +134,8 @@ def _resolve_portal_user(
     *,
     expected_portal: str,
 ) -> AuthenticatedUser:
+    if expected_portal == "user":
+        _enforce_admin_boundary(request, conn, settings)
     token = _extract_bearer_or_cookie(request, portal=expected_portal)
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
@@ -149,7 +158,6 @@ def _resolve_portal_user(
 
     if session_id is None or not is_session_active(
         conn, session_id=session_id, user_id=user_id, portal=expected_portal,
-        idle_minutes=settings.session_idle_timeout_minutes,
     ):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has been logged out or expired.")
 
@@ -160,45 +168,66 @@ def _resolve_portal_user(
 
     if user.tenant_id != tenant_id:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session tenant changed.")
-    if expected_portal == "admin" and user.role != "admin":
+    if expected_portal == "admin" and (user.role != "admin" or not user.admin_allowed):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin role required.")
     if expected_portal == "user" and user.role == "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin accounts must sign in through the dedicated Admin Portal.",
         )
+    if str(payload.get("role")) != user.role:
+        raise HTTPException(status_code=403, detail="Your role changed. Sign in again.")
+    if expected_portal == "admin":
+        _revoke_user_cookie_session(request, conn, settings)
     return user
 
 
-def _assert_no_active_portal_session(
-    request: Request,
-    conn: psycopg.Connection,
-    settings: Settings,
-    *,
-    portal: str,
-) -> None:
-    access_key, _, _ = _cookie_names(portal)
-    token = request.cookies.get(access_key)
-    if not token:
-        return
-    try:
-        payload = decode_access_token(token, secret_key=settings.jwt_secret_key)
-        if str(payload.get("portal") or "user") != portal:
-            return
-        sid_raw = payload.get("sid")
-        user_id = uuid.UUID(str(payload["sub"]))
-        if not sid_raw or not is_session_active(
-            conn, session_id=uuid.UUID(str(sid_raw)), user_id=user_id, portal=portal,
-            idle_minutes=settings.session_idle_timeout_minutes,
-        ):
-            return
-        get_active_user_by_id(conn, user_id)
-    except (jwt.PyJWTError, KeyError, ValueError, AuthServiceError):
-        return
-    raise HTTPException(
-        status_code=status.HTTP_409_CONFLICT,
-        detail="An active session is already signed in on this portal. Log out before switching accounts.",
+def _active_portal_cookie(request: Request, conn: psycopg.Connection, settings: Settings, portal: str) -> bool:
+    _, refresh_key, _ = _cookie_names(portal)
+    refresh = request.cookies.get(refresh_key)
+    session_id = _extract_session_id_from_cookie(request, settings, portal=portal)
+    if session_id is None and not refresh:
+        return False
+    digest = hmac_sha256_hex(settings.otp_hmac_secret, refresh) if refresh else None
+    with conn.transaction():
+        active = conn.execute(
+            """
+            SELECT 1 FROM auth_core.refresh_sessions s JOIN auth_core.users u USING (user_id)
+            WHERE (s.session_id = %s OR s.token_hmac = %s OR
+                   (s.previous_token_hmac = %s AND s.previous_token_until > now()))
+              AND s.portal = %s AND s.revoked_at IS NULL AND s.expires_at > now()
+              AND u.is_active AND u.is_verified
+              AND CASE WHEN s.portal = 'admin' THEN u.role = 'admin' AND u.admin_allowed ELSE u.role <> 'admin' END
+            """,
+            (session_id, digest, digest, portal),
+        ).fetchone()
+    return active is not None
+
+
+def _revoke_user_cookie_session(request: Request, conn: psycopg.Connection, settings: Settings) -> None:
+    logout_user_session(
+        conn, settings=settings, portal="user", refresh_token=request.cookies.get("refresh_token"),
+        session_id=_extract_session_id_from_cookie(request, settings, portal="user"),
     )
+
+
+def _enforce_admin_boundary(request: Request, conn: psycopg.Connection, settings: Settings) -> None:
+    if _active_portal_cookie(request, conn, settings, "admin"):
+        _revoke_user_cookie_session(request, conn, settings)
+        raise HTTPException(status_code=403, detail="Sign out of the Admin portal to use the user workspace.")
+
+
+def _assert_no_active_portal_session(request: Request, conn: psycopg.Connection, settings: Settings) -> None:
+    if _active_portal_cookie(request, conn, settings, "admin"):
+        _revoke_user_cookie_session(request, conn, settings)
+    elif not _active_portal_cookie(request, conn, settings, "user"):
+        return
+    raise HTTPException(status_code=409, detail="Sign out from the active VaultBI session before switching accounts.")
+
+
+def _browser_binding(request: Request, settings: Settings) -> str | None:
+    value = request.cookies.get("vaultbi_browser")
+    return hmac_sha256_hex(settings.otp_hmac_secret, f"browser-session:{value}") if value else None
 
 
 def get_current_user(
@@ -222,6 +251,9 @@ def require_admin(admin_user: AuthenticatedUser = Depends(get_current_admin)) ->
 
 
 def _detect_portal_from_request(request: Request, settings: Settings) -> str:
+    portal = request.headers.get("x-vaultbi-portal")
+    if portal in {"user", "admin"}:
+        return portal
     if request.cookies.get("admin_access_token"):
         return "admin"
     if request.cookies.get("access_token"):
@@ -271,12 +303,14 @@ class SignupRequest(BaseModel):
 
 
 class VerifyOtpRequest(BaseModel):
-    email: EmailStr
+    email: EmailStr | None = None
+    verification_ref: str | None = Field(default=None, max_length=512)
     otp_code: str = Field(min_length=6, max_length=8)
 
 
 class ResendOtpRequest(BaseModel):
-    email: EmailStr
+    email: EmailStr | None = None
+    verification_ref: str | None = Field(default=None, max_length=512)
 
 
 class LoginRequest(BaseModel):
@@ -286,6 +320,38 @@ class LoginRequest(BaseModel):
 
 class UpdateRoleRequest(BaseModel):
     role: AppRole
+    expected_role: AppRole | None = None
+
+
+class ProfileRequest(BaseModel):
+    display_name: str = Field(max_length=80)
+
+
+class ConfirmPasswordRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=128)
+
+
+class AdminInviteRequest(ConfirmPasswordRequest):
+    target_user_id: uuid.UUID | None = None
+    email: EmailStr | None = None
+    display_name: str | None = Field(default=None, max_length=80)
+    reason: str = Field(min_length=1, max_length=280)
+
+
+class InvitationTokenRequest(BaseModel):
+    token: str = Field(min_length=43, max_length=43, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class AcceptInvitationRequest(InvitationTokenRequest, ConfirmPasswordRequest):
+    username: str | None = Field(default=None, max_length=64)
+
+
+def _verification_email(conn: psycopg.Connection, body: VerifyOtpRequest | ResendOtpRequest, settings: Settings) -> str:
+    if body.verification_ref:
+        return email_for_verification(conn, body.verification_ref, settings)
+    if body.email:
+        return str(body.email)
+    raise AuthServiceError(422, "Enter your account email or use the sign-up verification link.")
 
 
 def _user_dict(user: AuthenticatedUser) -> dict[str, Any]:
@@ -308,7 +374,7 @@ def signup_endpoint(
     settings: Settings = Depends(get_settings_dep),
     otp_sender: EmailOtpSender = Depends(get_otp_sender_dep),
 ) -> dict[str, Any]:
-    _assert_no_active_portal_session(request, conn, settings, portal="user")
+    _assert_no_active_portal_session(request, conn, settings)
     try:
         return signup_user(
             conn,
@@ -333,7 +399,7 @@ def verify_otp_endpoint(
     try:
         verify_email_otp(
             conn,
-            email=str(body.email),
+            email=_verification_email(conn, body, settings),
             otp_code=body.otp_code,
             settings=settings,
         )
@@ -352,7 +418,7 @@ def resend_otp_endpoint(
     try:
         return resend_email_otp(
             conn,
-            email=str(body.email),
+            email=_verification_email(conn, body, settings),
             settings=settings,
             otp_sender=otp_sender,
         )
@@ -370,7 +436,7 @@ def login_endpoint(
     conn: psycopg.Connection = Depends(get_db_conn),
     settings: Settings = Depends(get_settings_dep),
 ) -> dict[str, Any]:
-    _assert_no_active_portal_session(request, conn, settings, portal="user")
+    _assert_no_active_portal_session(request, conn, settings)
     try:
         tokens = authenticate_user(
             conn,
@@ -378,6 +444,7 @@ def login_endpoint(
             password=body.password,
             settings=settings,
             expected_portal="user",
+            browser_binding=_browser_binding(request, settings),
         )
     except AuthServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
@@ -393,6 +460,7 @@ def refresh_endpoint(
     conn: psycopg.Connection = Depends(get_db_conn),
     settings: Settings = Depends(get_settings_dep),
 ) -> dict[str, Any]:
+    _enforce_admin_boundary(request, conn, settings)
     raw_refresh = request.cookies.get("refresh_token")
     if not raw_refresh:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh cookie missing.")
@@ -456,7 +524,7 @@ def admin_login_endpoint(
     conn: psycopg.Connection = Depends(get_db_conn),
     settings: Settings = Depends(get_settings_dep),
 ) -> dict[str, Any]:
-    _assert_no_active_portal_session(request, conn, settings, portal="admin")
+    _assert_no_active_portal_session(request, conn, settings)
     try:
         tokens = authenticate_user(
             conn,
@@ -464,6 +532,7 @@ def admin_login_endpoint(
             password=body.password,
             settings=settings,
             expected_portal="admin",
+            browser_binding=_browser_binding(request, settings),
         )
     except AuthServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
@@ -493,6 +562,8 @@ def admin_refresh_endpoint(
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
     _set_auth_cookies(response, tokens, settings, portal="admin")
+    _revoke_user_cookie_session(request, conn, settings)
+    _clear_auth_cookies(response, settings, portal="user")
     return {"status": "refreshed", "user": _user_dict(tokens.user)}
 
 
@@ -518,6 +589,115 @@ def admin_logout_endpoint(
 @router.get("/auth/admin/me")
 def admin_me_endpoint(admin_user: AuthenticatedUser = Depends(get_current_admin)) -> dict[str, Any]:
     return _user_dict(admin_user)
+
+
+@router.post("/auth/activity")
+@router.post("/auth/admin/activity")
+def account_activity(
+    request: Request, response: Response, conn: psycopg.Connection = Depends(get_db_conn),
+    settings: Settings = Depends(get_settings_dep),
+) -> dict[str, str]:
+    portal = "admin" if request.url.path.endswith("/admin/activity") else "user"
+    actor = _resolve_portal_user(request, conn, settings, expected_portal=portal)
+    _, refresh_key, _ = _cookie_names(portal)
+    refresh = request.cookies.get(refresh_key)
+    session_id = _extract_session_id_from_cookie(request, settings, portal=portal)
+    if not refresh or session_id is None:
+        raise HTTPException(status_code=401, detail="Session has expired.")
+    with conn.transaction():
+        renewed = refresh_user_session(conn, refresh_token=refresh, settings=settings, expected_portal=portal)
+        if renewed.session_id != session_id or not touch_session(
+            conn, session_id=session_id, user_id=actor.user_id, days=settings.refresh_token_ttl_days,
+        ):
+            raise AuthServiceError(401, "Session has expired.")
+    _set_auth_cookies(response, replace(renewed, refresh_max_age=settings.refresh_token_ttl_days * 86400), settings)
+    return {"status": "active"}
+
+
+@router.get("/auth/profile")
+@router.get("/auth/admin/profile")
+def read_account_profile(
+    request: Request, conn: psycopg.Connection = Depends(get_db_conn),
+    settings: Settings = Depends(get_settings_dep),
+) -> dict:
+    portal = "admin" if request.url.path.endswith("/admin/profile") else "user"
+    return account_profile(conn, _resolve_portal_user(request, conn, settings, expected_portal=portal))
+
+
+@router.patch("/auth/profile")
+@router.patch("/auth/admin/profile")
+def update_account_profile(
+    body: ProfileRequest, request: Request, conn: psycopg.Connection = Depends(get_db_conn),
+    settings: Settings = Depends(get_settings_dep),
+) -> dict:
+    portal = "admin" if request.url.path.endswith("/admin/profile") else "user"
+    actor = _resolve_portal_user(request, conn, settings, expected_portal=portal)
+    return account_profile(conn, actor, display_name=body.display_name)
+
+
+@router.get("/admin/invitations")
+def get_admin_invitations(
+    admin: AuthenticatedUser = Depends(get_current_admin), conn: psycopg.Connection = Depends(get_db_conn),
+) -> dict:
+    return {"invitations": list_admin_invitations(conn, admin)}
+
+
+@router.post("/admin/invitations", status_code=201)
+def create_admin_invitation(
+    body: AdminInviteRequest, admin: AuthenticatedUser = Depends(get_current_admin),
+    conn: psycopg.Connection = Depends(get_db_conn), settings: Settings = Depends(get_settings_dep),
+    sender: EmailOtpSender = Depends(get_otp_sender_dep),
+) -> dict:
+    if bool(body.target_user_id) == bool(body.email):
+        raise HTTPException(status_code=422, detail="Choose one existing account or enter a new email address.")
+    return issue_admin_invitation(conn, admin, settings, sender, **body.model_dump())
+
+
+@router.post("/admin/invitations/{invitation_id}/resend", status_code=201)
+def resend_admin_invitation(
+    invitation_id: uuid.UUID, body: ConfirmPasswordRequest, admin: AuthenticatedUser = Depends(get_current_admin),
+    conn: psycopg.Connection = Depends(get_db_conn), settings: Settings = Depends(get_settings_dep),
+    sender: EmailOtpSender = Depends(get_otp_sender_dep),
+) -> dict:
+    return issue_admin_invitation(conn, admin, settings, sender, password=body.password, resend_id=invitation_id)
+
+
+@router.post("/admin/invitations/{invitation_id}/revoke")
+def revoke_invitation_endpoint(
+    invitation_id: uuid.UUID, body: ConfirmPasswordRequest, admin: AuthenticatedUser = Depends(get_current_admin),
+    conn: psycopg.Connection = Depends(get_db_conn),
+) -> dict:
+    revoke_admin_invitation(conn, admin, invitation_id, body.password)
+    return {"status": "revoked"}
+
+
+@router.post("/admin/users/{user_id}/remove-admin-access")
+def remove_admin_access_endpoint(
+    user_id: uuid.UUID, body: ConfirmPasswordRequest, admin: AuthenticatedUser = Depends(get_current_admin),
+    conn: psycopg.Connection = Depends(get_db_conn),
+) -> dict:
+    remove_admin_access(conn, admin, user_id, body.password)
+    return {"status": "updated"}
+
+
+@router.post("/auth/admin-invitation/details")
+def view_admin_invitation(
+    body: InvitationTokenRequest, request: Request, conn: psycopg.Connection = Depends(get_db_conn),
+    settings: Settings = Depends(get_settings_dep),
+) -> dict:
+    _enforce_admin_boundary(request, conn, settings)
+    return admin_invitation_details(conn, body.token, settings)
+
+
+@router.post("/auth/admin-invitation/accept")
+def redeem_admin_invitation(
+    body: AcceptInvitationRequest, request: Request, response: Response,
+    conn: psycopg.Connection = Depends(get_db_conn), settings: Settings = Depends(get_settings_dep),
+) -> dict:
+    _assert_no_active_portal_session(request, conn, settings)
+    accept_admin_invitation(conn, body.token, settings, username=body.username, password=body.password)
+    _clear_auth_cookies(response, settings, portal="user")
+    return {"status": "accepted"}
 
 
 @router.get("/bi/capabilities")
@@ -575,6 +755,7 @@ def admin_update_role(
             target_user_id=user_id,
             new_role=body.role,
             admin_user=admin_user,
+            expected_role=body.expected_role,
         )
         return {"status": "updated", "user": _user_dict(updated)}
     except AuthServiceError as exc:

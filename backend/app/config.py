@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import uuid
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from app.environment import load_project_environment
 
@@ -45,8 +46,8 @@ class Settings:
     max_explain_cost: float = 50000.0
     max_plan_rows: int = 25000
     cors_origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
-    session_idle_timeout_minutes: int = 30
     groq_sql_alternate_model: str = ""
+    app_public_origin: str = "http://localhost:3000"
 
     def __post_init__(self) -> None:
         if self.llm_mode not in ("off", "synthetic_pilot"):
@@ -55,10 +56,15 @@ class Settings:
             raise ValueError("LLM_TIMEOUT_SECONDS must be greater than zero and at most 30.")
         if not 1 <= self.access_token_ttl_minutes <= 15:
             raise ValueError("ACCESS_TOKEN_TTL_MINUTES must be between 1 and 15.")
-        if not 1 <= self.refresh_token_ttl_days <= 7:
-            raise ValueError("REFRESH_TOKEN_TTL_DAYS must be between 1 and 7.")
-        if not 1 <= self.session_idle_timeout_minutes <= 60:
-            raise ValueError("SESSION_IDLE_TIMEOUT_MINUTES must be between 1 and 60.")
+        if not 1 <= self.refresh_token_ttl_days <= 30:
+            raise ValueError("REFRESH_TOKEN_TTL_DAYS must be between 1 and 30.")
+        origin = urlsplit(self.app_public_origin)
+        if (
+            origin.scheme not in {"http", "https"} or not origin.hostname
+            or origin.username or origin.password or origin.path or origin.query or origin.fragment
+            or (origin.scheme == "http" and origin.hostname not in {"localhost", "127.0.0.1"})
+        ):
+            raise ValueError("APP_PUBLIC_ORIGIN must be an HTTPS origin or localhost for development.")
 
 
 def get_settings() -> Settings:
@@ -77,10 +83,9 @@ def get_settings() -> Settings:
             raise RuntimeError("EMAIL_OTP_PROVIDER=console is forbidden in production.")
 
     cookie_secure_raw = os.getenv("COOKIE_SECURE", "").strip().lower()
-    if cookie_secure_raw:
-        cookie_secure = cookie_secure_raw in ("1", "true", "yes")
-    else:
-        cookie_secure = app_env == "production"
+    cookie_secure = (
+        app_env == "production" or os.getenv("CODESPACES") == "true" or cookie_secure_raw in ("1", "true", "yes")
+    )
 
     tenant_raw = os.getenv("DEFAULT_TENANT_ID", "11111111-1111-4111-8111-111111111111").strip()
     return Settings(
@@ -89,7 +94,7 @@ def get_settings() -> Settings:
         jwt_secret_key=jwt_secret,
         otp_hmac_secret=otp_secret,
         access_token_ttl_minutes=int(os.getenv("ACCESS_TOKEN_TTL_MINUTES", "15")),
-        refresh_token_ttl_days=int(os.getenv("REFRESH_TOKEN_TTL_DAYS", "7")),
+        refresh_token_ttl_days=int(os.getenv("REFRESH_TOKEN_TTL_DAYS", "30")),
         otp_ttl_minutes=int(os.getenv("OTP_TTL_MINUTES", "10")),
         otp_max_attempts=int(os.getenv("OTP_MAX_ATTEMPTS", "5")),
         otp_resend_cooldown_seconds=int(os.getenv("OTP_RESEND_COOLDOWN_SECONDS", "60")),
@@ -120,5 +125,5 @@ def get_settings() -> Settings:
             for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
             if origin.strip()
         ),
-        session_idle_timeout_minutes=int(os.getenv("SESSION_IDLE_TIMEOUT_MINUTES", "30")),
+        app_public_origin=os.getenv("APP_PUBLIC_ORIGIN", "http://localhost:3000").strip().rstrip("/"),
     )

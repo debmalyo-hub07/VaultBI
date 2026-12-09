@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import jwt
 import psycopg
 
 from app.agent.overview import build_overview_payload
@@ -47,6 +48,7 @@ class AuthenticatedUser:
     role: str
     is_verified: bool
     is_active: bool
+    admin_allowed: bool = False
 
 
 @dataclass(frozen=True)
@@ -68,7 +70,33 @@ def _row_to_user(row: tuple[Any, ...]) -> AuthenticatedUser:
         role=row[4],
         is_verified=bool(row[5]),
         is_active=bool(row[6]),
+        admin_allowed=bool(row[7]) if len(row) > 7 else False,
     )
+
+
+def verification_reference(user_id: uuid.UUID, settings: Settings) -> str:
+    return jwt.encode(
+        {"sub": str(user_id), "purpose": "email-verification", "exp": datetime.now(timezone.utc) + timedelta(hours=1)},
+        settings.otp_hmac_secret, algorithm="HS256",
+    )
+
+
+def email_for_verification(conn: psycopg.Connection, reference: str, settings: Settings) -> str:
+    try:
+        data = jwt.decode(reference, settings.otp_hmac_secret, algorithms=["HS256"], options={"require": ["exp", "sub"]})
+        if data.get("purpose") != "email-verification":
+            raise ValueError("Wrong verification purpose")
+        user_id = uuid.UUID(data["sub"])
+    except (jwt.PyJWTError, KeyError, ValueError) as exc:
+        raise AuthServiceError(400, "Verification link expired. Return to sign-up or enter your account email.") from exc
+    with conn.transaction():
+        row = conn.execute(
+            "SELECT email FROM auth_core.users WHERE user_id = %s AND tenant_id = %s AND is_active AND NOT is_verified",
+            (user_id, settings.default_tenant_id),
+        ).fetchone()
+    if row is None:
+        raise AuthServiceError(400, "Invalid verification request.")
+    return row[0]
 
 
 def _issue_otp_for_user(
@@ -150,6 +178,7 @@ def signup_user(
         "role": "executive_viewer",
         "is_verified": False,
         "otp_delivery": delivery_receipt.split(":", 1)[0],
+        "verification_ref": verification_reference(user_id, settings),
     }
 
 
@@ -172,9 +201,9 @@ def verify_email_otp(
             """
             SELECT u.user_id, u.tenant_id, u.username, u.email, u.role, u.is_verified, u.is_active
             FROM auth_core.users u
-            WHERE u.email_lower = lower(%s)
+            WHERE u.email_lower = lower(%s) AND u.tenant_id = %s AND u.is_active
             """,
-            (clean_email,),
+            (clean_email, settings.default_tenant_id),
         ).fetchone()
         if row is None:
             raise AuthServiceError(400, "Invalid verification request.")
@@ -269,9 +298,9 @@ def resend_email_otp(
             """
             SELECT user_id, username, email, is_verified
             FROM auth_core.users
-            WHERE email_lower = lower(%s)
+            WHERE email_lower = lower(%s) AND tenant_id = %s AND is_active
             """,
-            (clean_email,),
+            (clean_email, settings.default_tenant_id),
         ).fetchone()
         if row is None:
             raise AuthServiceError(404, "Account not found.")
@@ -313,18 +342,31 @@ def _create_session_tokens(
     user: AuthenticatedUser,
     settings: Settings,
     portal: str = "user",
+    browser_binding: str | None = None,
 ) -> SessionTokens:
     raw_refresh = generate_refresh_token()
     refresh_hmac = hmac_sha256_hex(settings.otp_hmac_secret, raw_refresh)
     session_id = uuid.uuid4()
     expires_at = datetime.now(timezone.utc) + timedelta(days=settings.refresh_token_ttl_days)
 
+    if browser_binding:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (browser_binding,))
+        active = conn.execute(
+            """
+            SELECT 1 FROM auth_core.refresh_sessions s JOIN auth_core.users u USING (user_id)
+            WHERE s.browser_binding = %s AND s.revoked_at IS NULL AND s.expires_at > now()
+              AND u.is_active AND u.is_verified AND (s.portal <> 'admin' OR u.admin_allowed)
+            """,
+            (browser_binding,),
+        ).fetchone()
+        if active:
+            raise AuthServiceError(409, "Sign out from the active VaultBI session before switching accounts.")
     conn.execute(
         """
-        INSERT INTO auth_core.refresh_sessions (session_id, user_id, token_hmac, expires_at, portal)
-        VALUES (%s, %s, %s, %s, %s)
+        INSERT INTO auth_core.refresh_sessions (session_id, user_id, token_hmac, expires_at, portal, browser_binding)
+        VALUES (%s, %s, %s, %s, %s, %s)
         """,
-        (session_id, user.user_id, refresh_hmac, expires_at, portal),
+        (session_id, user.user_id, refresh_hmac, expires_at, portal, browser_binding),
     )
 
     return _session_tokens(user, settings, portal, session_id, raw_refresh, expires_at)
@@ -358,7 +400,8 @@ def has_any_admin(conn: psycopg.Connection, *, tenant_id: uuid.UUID) -> bool:
     """Return True if at least one admin account already exists for the configured tenant."""
     with conn.transaction():
         row = conn.execute(
-            "SELECT EXISTS (SELECT 1 FROM auth_core.users WHERE tenant_id = %s AND role = 'admin')",
+            """SELECT EXISTS (SELECT 1 FROM auth_core.users
+               WHERE tenant_id = %s AND role = 'admin' AND admin_allowed AND is_active AND is_verified)""",
             (tenant_id,),
         ).fetchone()
     return bool(row and row[0])
@@ -371,37 +414,41 @@ def authenticate_user(
     password: str,
     settings: Settings,
     expected_portal: str = "user",
+    browser_binding: str | None = None,
 ) -> SessionTokens:
     """Authenticate username/email + password for a specific portal and issue DB-tracked JWT."""
     clean_id = identifier.strip()
     with conn.transaction():
         row = conn.execute(
             """
-            SELECT user_id, tenant_id, username, email, role, is_verified, is_active, password_hash
+            SELECT user_id, tenant_id, username, email, role, is_verified, is_active, admin_allowed, password_hash
             FROM auth_core.users
-            WHERE username_lower = lower(%s) OR email_lower = lower(%s)
+            WHERE tenant_id = %s AND (username_lower = lower(%s) OR email_lower = lower(%s))
             LIMIT 1
+            FOR SHARE
             """,
-            (clean_id, clean_id),
+            (settings.default_tenant_id, clean_id, clean_id),
         ).fetchone()
         if row is None:
             dummy_password_check(password)
             raise AuthServiceError(401, "Invalid credentials.")
 
-        user = _row_to_user(row[:7])
-        stored_hash = row[7]
+        user = _row_to_user(row[:8])
+        stored_hash = row[8]
         if not verify_password(password, stored_hash):
             raise AuthServiceError(401, "Invalid credentials.")
         if not user.is_active:
             raise AuthServiceError(403, "Account is deactivated.")
         if not user.is_verified:
             raise AuthServiceError(403, "Email verification required before login.")
-        if expected_portal == "admin" and user.role != "admin":
+        if expected_portal == "admin" and (user.role != "admin" or not user.admin_allowed):
             raise AuthServiceError(403, "Admin credentials required for this portal.")
         if expected_portal == "user" and user.role == "admin":
             raise AuthServiceError(403, "Admin accounts must sign in via the dedicated Admin portal.")
 
-        return _create_session_tokens(conn, user=user, settings=settings, portal=expected_portal)
+        return _create_session_tokens(
+            conn, user=user, settings=settings, portal=expected_portal, browser_binding=browser_binding,
+        )
 
 
 def refresh_user_session(
@@ -417,35 +464,48 @@ def refresh_user_session(
         row = conn.execute(
             """
             SELECT s.session_id, s.expires_at, s.revoked_at,
-                   u.user_id, u.tenant_id, u.username, u.email, u.role, u.is_verified, u.is_active
+                   u.user_id, u.tenant_id, u.username, u.email, u.role, u.is_verified, u.is_active, u.admin_allowed,
+                   s.token_hmac, COALESCE(s.previous_token_until > now(), false)
             FROM auth_core.refresh_sessions s
             JOIN auth_core.users u ON u.user_id = s.user_id
-            WHERE s.token_hmac = %s AND s.portal = %s
-              AND s.last_seen_at > now() - make_interval(mins => %s)
+            WHERE (s.token_hmac = %s OR (s.previous_token_hmac = %s AND s.previous_token_until > now()))
+              AND s.portal = %s
             FOR UPDATE OF s
             """,
-            (token_hmac, expected_portal, settings.session_idle_timeout_minutes),
+            (token_hmac, token_hmac, expected_portal),
         ).fetchone()
         if row is None:
             raise AuthServiceError(401, "Invalid refresh session.")
 
         session_id, expires_at, revoked_at = row[0], row[1], row[2]
-        user = _row_to_user(row[3:10])
+        user = _row_to_user(row[3:11])
+        current_hmac, within_rotation = row[11:13]
         if revoked_at is not None or expires_at <= datetime.now(timezone.utc):
             raise AuthServiceError(401, "Refresh session expired or revoked.")
         if not user.is_active or not user.is_verified:
             raise AuthServiceError(403, "Account is inactive or unverified.")
-        if expected_portal == "admin" and user.role != "admin":
+        if expected_portal == "admin" and (user.role != "admin" or not user.admin_allowed):
             raise AuthServiceError(403, "Admin credentials required.")
         if expected_portal == "user" and user.role == "admin":
             raise AuthServiceError(403, "Use Admin portal for admin sessions.")
 
-        new_refresh = generate_refresh_token()
+        # Concurrent refreshes from the same browser receive the same successor.
+        successor = hmac_sha256_hex(settings.otp_hmac_secret, f"refresh-successor:{refresh_token}")
+        if current_hmac != token_hmac:
+            if not constant_time_equals(current_hmac, hmac_sha256_hex(settings.otp_hmac_secret, successor)):
+                raise AuthServiceError(401, "Invalid refresh session.")
+            return _session_tokens(user, settings, expected_portal, session_id, successor, expires_at)
+        if within_rotation:
+            return _session_tokens(user, settings, expected_portal, session_id, refresh_token, expires_at)
         conn.execute(
-            "UPDATE auth_core.refresh_sessions SET token_hmac = %s, last_seen_at = now() WHERE session_id = %s",
-            (hmac_sha256_hex(settings.otp_hmac_secret, new_refresh), session_id),
+            """
+            UPDATE auth_core.refresh_sessions
+              SET previous_token_hmac = token_hmac, previous_token_until = now() + interval '15 seconds', token_hmac = %s
+              WHERE session_id = %s
+            """,
+            (hmac_sha256_hex(settings.otp_hmac_secret, successor), session_id),
         )
-        return _session_tokens(user, settings, expected_portal, session_id, new_refresh, expires_at)
+        return _session_tokens(user, settings, expected_portal, session_id, successor, expires_at)
 
 
 def logout_user_session(
@@ -465,7 +525,7 @@ def logout_user_session(
                 """
                 UPDATE auth_core.refresh_sessions
                    SET revoked_at = COALESCE(revoked_at, now())
-                 WHERE session_id = %s AND portal = %s
+                 WHERE session_id = %s AND portal = %s AND revoked_at IS NULL
                 """,
                 (session_id, portal),
             )
@@ -475,26 +535,38 @@ def logout_user_session(
                 """
                 UPDATE auth_core.refresh_sessions
                    SET revoked_at = COALESCE(revoked_at, now())
-                 WHERE token_hmac = %s AND portal = %s
+                 WHERE (token_hmac = %s OR (previous_token_hmac = %s AND previous_token_until > now()))
+                   AND portal = %s AND revoked_at IS NULL
                 """,
-                (token_hmac, portal),
+                (token_hmac, token_hmac, portal),
             )
 
 
 def is_session_active(
-    conn: psycopg.Connection, *, session_id: uuid.UUID, user_id: uuid.UUID, portal: str, idle_minutes: int,
+    conn: psycopg.Connection, *, session_id: uuid.UUID, user_id: uuid.UUID, portal: str,
 ) -> bool:
-    """Check the portal and expiry and extend the session's activity window."""
+    """Check expiry independently of activity so telemetry cannot keep a session alive."""
     with conn.transaction():
         row = conn.execute(
             """
-            UPDATE auth_core.refresh_sessions SET last_seen_at = now()
+            SELECT session_id FROM auth_core.refresh_sessions
             WHERE session_id = %s AND user_id = %s AND portal = %s
               AND revoked_at IS NULL AND expires_at > now()
-              AND last_seen_at > now() - make_interval(mins => %s)
+            """,
+            (session_id, user_id, portal),
+        ).fetchone()
+    return row is not None
+
+
+def touch_session(conn: psycopg.Connection, *, session_id: uuid.UUID, user_id: uuid.UUID, days: int) -> bool:
+    with conn.transaction():
+        row = conn.execute(
+            """
+            UPDATE auth_core.refresh_sessions SET last_seen_at = now(), expires_at = now() + make_interval(days => %s)
+            WHERE session_id = %s AND user_id = %s AND revoked_at IS NULL AND expires_at > now()
             RETURNING session_id
             """,
-            (session_id, user_id, portal, idle_minutes),
+            (days, session_id, user_id),
         ).fetchone()
     return row is not None
 
@@ -504,7 +576,7 @@ def get_active_user_by_id(conn: psycopg.Connection, user_id: uuid.UUID) -> Authe
     with conn.transaction():
         row = conn.execute(
             """
-            SELECT user_id, tenant_id, username, email, role, is_verified, is_active
+            SELECT user_id, tenant_id, username, email, role, is_verified, is_active, admin_allowed
             FROM auth_core.users
             WHERE user_id = %s
             """,
@@ -551,10 +623,13 @@ def update_user_role(
     target_user_id: uuid.UUID,
     new_role: str,
     admin_user: AuthenticatedUser,
+    expected_role: str | None = None,
 ) -> AuthenticatedUser:
     """Promote or demote a user's RBAC role and record an immutable audit entry."""
     if new_role not in VALID_ROLES:
         raise AuthServiceError(422, f"Invalid role {new_role!r}. Must be one of {VALID_ROLES}.")
+    if new_role == "admin":
+        raise AuthServiceError(403, "Use Admin Invitations to grant Administrator access.")
 
     with actor_transaction(conn, admin_user.tenant_id, admin_user.user_id, admin_user.role):
         row = conn.execute(
@@ -572,6 +647,10 @@ def update_user_role(
         target = _row_to_user(row)
         if target.user_id == admin_user.user_id:
             raise AuthServiceError(400, "Active user cannot modify their own role.")
+        if target.role == "admin":
+            raise AuthServiceError(403, "Use Admin Invitations to manage Administrator access.")
+        if expected_role is not None and target.role != expected_role:
+            raise AuthServiceError(409, "This user's role changed. Refresh the directory and review the change again.")
 
         if target.role == new_role:
             return target
@@ -579,6 +658,10 @@ def update_user_role(
         conn.execute(
             "UPDATE auth_core.users SET role = %s WHERE user_id = %s",
             (new_role, target.user_id),
+        )
+        conn.execute(
+            "UPDATE auth_core.refresh_sessions SET revoked_at = now() WHERE user_id = %s AND revoked_at IS NULL",
+            (target.user_id,),
         )
         conn.execute(
             """

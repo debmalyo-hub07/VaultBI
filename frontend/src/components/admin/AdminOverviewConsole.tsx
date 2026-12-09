@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { motion } from "motion/react";
 import {
@@ -20,38 +20,66 @@ import type { AdminTelemetryPayload } from "@/lib/types";
 import { KpiBentoGrid } from "@/components/copilot/KpiBentoGrid";
 import { VegaChartCard } from "@/components/copilot/VegaChartCard";
 
+function keepUnchangedChart<T>(previous: T | undefined, next: T): T {
+  return previous && JSON.stringify(previous) === JSON.stringify(next) ? previous : next;
+}
+
 export function AdminOverviewConsole() {
   const [telemetry, setTelemetry] = useState<AdminTelemetryPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [liveEnabled, setLiveEnabled] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+  const activeRequest = useRef<AbortController | null>(null);
 
   const loadTelemetry = useCallback(async (background = false) => {
+    if (activeRequest.current || document.hidden) return;
+    const request = new AbortController();
+    activeRequest.current = request;
     if (!background) setLoading(true);
     else setRefreshing(true);
-    setError(null);
     try {
-      const data = await fetchAdminTelemetry();
-      setTelemetry(data);
+      const data = await fetchAdminTelemetry(request.signal);
+      if (request.signal.aborted) return;
+      setTelemetry((previous) => ({
+        ...data,
+        overview: {
+          ...data.overview,
+          vega_lite_spec: keepUnchangedChart(previous?.overview.vega_lite_spec, data.overview.vega_lite_spec),
+        },
+        query_volume_bar_spec: keepUnchangedChart(previous?.query_volume_bar_spec, data.query_volume_bar_spec),
+      }));
+      setError(null);
+      setLastUpdated(new Date());
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : "Unable to load admin telemetry.");
+      if (!request.signal.aborted) setError(err instanceof ApiClientError ? err.message : "Unable to load admin telemetry.");
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (activeRequest.current === request) {
+        activeRequest.current = null;
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void loadTelemetry(false);
+    return () => {
+      activeRequest.current?.abort();
+      activeRequest.current = null;
+    };
   }, [loadTelemetry]);
 
   useEffect(() => {
     if (!liveEnabled) return;
-    const id = window.setInterval(() => {
-      void loadTelemetry(true);
-    }, 15000);
-    return () => window.clearInterval(id);
+    const update = () => { if (!document.hidden) void loadTelemetry(true); };
+    const id = window.setInterval(update, 15000);
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", update);
+    };
   }, [liveEnabled, loadTelemetry]);
 
   if (loading && !telemetry) {
@@ -87,25 +115,32 @@ export function AdminOverviewConsole() {
           <p className="text-xs text-[var(--text-muted)]">
             Real-time acquiring KPIs, query governance bars, active portal sessions, and model health.
           </p>
+          {lastUpdated && <p className="mt-1 text-xs text-[var(--text-muted)]">
+            Last updated <time dateTime={lastUpdated.toISOString()}>{lastUpdated.toLocaleTimeString()}</time>
+            {error ? " · Showing last successful data" : ""}
+          </p>}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setLiveEnabled((v) => !v)}
+            aria-pressed={liveEnabled}
             className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
               liveEnabled
                 ? "border-emerald-500/40 bg-emerald-500/10 text-[var(--accent-primary)]"
                 : "border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-muted)]"
             }`}
           >
-            <Radio className={`h-3.5 w-3.5 ${liveEnabled ? "motion-safe:animate-pulse" : ""}`} />
+            <Radio className="h-3.5 w-3.5" />
             <span>{liveEnabled ? "Live Telemetry (15s)" : "Live Paused"}</span>
           </button>
 
           <button
             type="button"
             onClick={() => void loadTelemetry(true)}
+            disabled={refreshing || loading}
+            aria-busy={refreshing}
             className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--border-strong)] cursor-pointer"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "motion-safe:animate-spin" : ""}`} />
@@ -123,7 +158,7 @@ export function AdminOverviewConsole() {
       </div>
 
       {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-[var(--accent-danger)]">
+        <div role="status" className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-[var(--accent-danger)]">
           {error}
         </div>
       )}

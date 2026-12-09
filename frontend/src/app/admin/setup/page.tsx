@@ -1,6 +1,9 @@
 import Link from "next/link";
+import { redirectActivePortal } from "@/lib/server-session";
 
-export default function AdminSetupPage() {
+export default async function AdminSetupPage() {
+  await redirectActivePortal("admin");
+  await redirectActivePortal("user");
   return (
     <main className="mx-auto flex min-h-screen max-w-xl flex-col justify-center gap-4 px-6">
       <h1 className="text-2xl font-bold">Administrator setup</h1>

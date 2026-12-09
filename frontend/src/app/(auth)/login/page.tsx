@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Loader2 } from "lucide-react";
 import { AuthPortalShell } from "@/components/auth/AuthPortalShell";
+import { PasswordField } from "@/components/auth/PasswordField";
 import { ApiClientError, fetchSession, loginAccount } from "@/lib/api-client";
 
 export default function LoginPage() {
@@ -32,7 +33,7 @@ export default function LoginPage() {
     setLoading(true);
     try {
       await loginAccount({ identifier: identifier.trim(), password });
-      router.push("/workspace");
+      window.location.replace("/workspace");
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Unable to sign in.");
     } finally {
@@ -58,7 +59,6 @@ export default function LoginPage() {
             autoComplete="username"
             value={identifier}
             onChange={(e) => setIdentifier(e.target.value)}
-            placeholder="name@company.com"
             className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm outline-none transition focus:border-[var(--accent-primary)]"
           />
         </div>
@@ -67,20 +67,18 @@ export default function LoginPage() {
           <label htmlFor="password" className="text-xs font-medium text-[var(--text-secondary)]">
             Password
           </label>
-          <input
+          <PasswordField
             id="password"
-            type="password"
             required
+            maxLength={128}
             autoComplete="current-password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder="Enter password"
-            className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm outline-none transition focus:border-[var(--accent-primary)]"
           />
         </div>
 
         {error && (
-          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-[var(--accent-danger)]">
+          <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-[var(--accent-danger)]">
             {error}
           </div>
         )}

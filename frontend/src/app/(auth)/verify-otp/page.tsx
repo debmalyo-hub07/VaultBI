@@ -11,13 +11,16 @@ import { ApiClientError, resendOtpCode, verifyOtpCode } from "@/lib/api-client";
 function VerifyOtpForm() {
   const router = useRouter();
   const params = useSearchParams();
-  const [email, setEmail] = useState(params.get("email") ?? "");
+  const reference = params.get("ref");
+  const [email, setEmail] = useState("");
+  const verification = reference ? { verification_ref: reference } : { email: email.trim() };
   const [delivery, setDelivery] = useState<string | null>(params.get("delivery"));
   const [otp, setOtp] = useState("");
   const [cooldown, setCooldown] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [resending, setResending] = useState(false);
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -35,8 +38,8 @@ function VerifyOtpForm() {
     setStatusMsg(null);
     setLoading(true);
     try {
-      await verifyOtpCode({ email: email.trim(), otp_code: otp });
-      setStatusMsg("Email verified cleanly. Redirecting to sign in...");
+      await verifyOtpCode({ ...verification, otp_code: otp });
+      setStatusMsg("Email verified. Returning to sign in…");
       window.setTimeout(() => router.push("/login"), 900);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Verification failed.");
@@ -46,11 +49,12 @@ function VerifyOtpForm() {
   };
 
   const handleResend = async () => {
-    if (!email.trim() || cooldown > 0) return;
+    if ((!reference && !email.trim()) || cooldown > 0 || resending) return;
     setError(null);
     setStatusMsg(null);
+    setResending(true);
     try {
-      const res = await resendOtpCode({ email: email.trim() });
+      const res = await resendOtpCode(verification);
       const mode = res.otp_delivery ?? delivery;
       if (mode) setDelivery(mode);
       setCooldown(60);
@@ -61,12 +65,14 @@ function VerifyOtpForm() {
       );
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Unable to resend code.");
+    } finally {
+      setResending(false);
     }
   };
 
   return (
     <form onSubmit={handleVerify} className="space-y-5">
-      <div className="space-y-1.5">
+      {!reference && <div className="space-y-1.5">
         <label htmlFor="otp-email" className="text-xs font-medium text-[var(--text-secondary)]">
           Account Email
         </label>
@@ -76,10 +82,12 @@ function VerifyOtpForm() {
           required
           value={email}
           onChange={(e) => setEmail(e.target.value)}
-          placeholder="name@company.com"
+          autoComplete="email"
           className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm outline-none transition focus:border-[var(--accent-primary)]"
         />
-      </div>
+      </div>}
+      {reference && <button type="button" className="text-xs text-[var(--accent-primary)] underline"
+        onClick={() => router.replace("/verify-otp")}>Enter account email instead</button>}
 
       <div className="space-y-2">
         <label className="text-xs font-medium text-[var(--text-secondary)] block">
@@ -89,7 +97,7 @@ function VerifyOtpForm() {
       </div>
 
       {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-[var(--accent-danger)]">
+        <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-[var(--accent-danger)]">
           {error}
         </div>
       )}
@@ -120,7 +128,7 @@ function VerifyOtpForm() {
         <button
           type="button"
           onClick={handleResend}
-          disabled={cooldown > 0}
+          disabled={cooldown > 0 || resending}
           className="inline-flex items-center gap-1.5 font-medium text-[var(--accent-primary)] disabled:text-[var(--text-muted)] cursor-pointer"
         >
           <RefreshCw className="h-3.5 w-3.5" />
