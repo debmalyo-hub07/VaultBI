@@ -6,12 +6,14 @@ import { useRouter } from "next/navigation";
 import { motion } from "motion/react";
 import { ArrowRight, Loader2 } from "lucide-react";
 import { VaultBrand } from "@/components/VaultBrand";
+import { BackendReconnectCard } from "@/components/auth/BackendReconnectCard";
 import { PasswordField } from "@/components/auth/PasswordField";
 import { ApiClientError, fetchAdminSession, loginAdminAccount } from "@/lib/api-client";
 
 export default function AdminLoginPage() {
   const router = useRouter();
   const [checking, setChecking] = useState(true);
+  const [backendUnavailable, setBackendUnavailable] = useState(false);
   const [adminExists, setAdminExists] = useState(true);
 
   const [identifier, setIdentifier] = useState("");
@@ -27,6 +29,7 @@ export default function AdminLoginPage() {
         router.replace("/admin");
         return;
       }
+      setBackendUnavailable(Boolean(s.backend_unavailable));
       setAdminExists(s.admin_exists ?? true);
       setChecking(false);
     });
@@ -48,6 +51,10 @@ export default function AdminLoginPage() {
       setLoading(false);
     }
   };
+
+  if (backendUnavailable) {
+    return <BackendReconnectCard portal="admin" portalLabel="Admin Console" recoveryHref="/admin/login" />;
+  }
 
   return (
     <div className="aurora-surface flex min-h-dvh flex-col items-center justify-center px-4 py-10">

@@ -46,6 +46,10 @@ async function requestWithSession(
   if (upstream.status !== 401 || !renew) return { upstream, rotatedCookies: [] };
 
   const renewed = await refreshBackendSession(headers.get("cookie"), portal);
+  if (renewed.status >= 500) {
+    await upstream.body?.cancel();
+    return { upstream: Response.json({ detail: "Backend service unavailable" }, { status: 502 }), rotatedCookies: [] };
+  }
   const name = portal === "admin" ? "admin_access_token" : "access_token";
   const access = renewed.cookies.find((cookie) => cookie.startsWith(`${name}=`));
   if (!access) return { upstream, rotatedCookies: [] };

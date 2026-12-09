@@ -2,6 +2,7 @@ import { cache } from "react";
 import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { FASTAPI_INTERNAL_URL, refreshBackendSession } from "./portal-refresh";
+import { sessionNavigationParams } from "./session-navigation";
 import type { SessionCapabilities } from "./types";
 
 export interface ResolvedPortalUser {
@@ -134,6 +135,10 @@ export async function redirectActivePortal(portal: "admin" | "user") {
   const destination = portal === "admin" ? "/admin" : "/workspace";
   const session = await resolvePortalSession(portal);
   if (session.status === "authenticated") redirect(destination);
+  if (portal === "admin" && session.status === "backend_unavailable") {
+    const current = (await headers()).get("x-vaultbi-page");
+    redirect(`/session/reconnect?${sessionNavigationParams(destination, current)}`);
+  }
   if (session.status === "unauthenticated" && session.refresh_available) {
     const current = (await headers()).get("x-vaultbi-page") ?? "/";
     redirect(`/api/session/restore?page=${destination}&from=${encodeURIComponent(current)}`);
