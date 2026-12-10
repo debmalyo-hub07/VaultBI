@@ -3,7 +3,7 @@ import { VaultBrand } from "@/components/VaultBrand";
 import { SiteScene } from "./SiteScene";
 
 const GROUPS = [
-  { title: "Product", links: [["About", "/about"], ["Features", "/features"], ["Workflow", "/workflow"], ["Security", "/security"]] },
+  { title: "Product", links: [["About", "/about"], ["Features", "/features"], ["Workflow", "/workflow"], ["Security", "/security"], ["Finance demo", "/demo"]] },
   { title: "Access", links: [["Sign in", "/login"], ["Admin portal", "/admin/login"], ["Create an account", "/signup"]] },
   { title: "Legal", links: [["Terms of use", "/legal/terms"], ["Privacy & cookies", "/legal/privacy"], ["Copyright & notices", "/legal/copyright"]] },
 ] as const;

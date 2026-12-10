@@ -36,7 +36,7 @@ const STATE_LABELS: Record<ChatTurn["status"], string> = {
 export function PipelineStepper({ stages, isStreaming, status, hasReceipt, reviewStatus, safetyGate, executionMs }: PipelineStepperProps) {
   const [expanded, setExpanded] = useState(false);
   const seenKeys = new Set(stages.map((s) => s.stage));
-  const blocked = status === "blocked" || (safetyGate && !safetyGate.passed);
+  const blocked = status === "blocked" || (safetyGate && !safetyGate.passed && safetyGate.level !== "LLM_ROUTER");
   const verified = status === "completed" && hasReceipt && !blocked;
   const activeStage = stages[stages.length - 1]?.stage;
 

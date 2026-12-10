@@ -1,10 +1,59 @@
-# VaultBI synthetic-data pilot
+# VaultBI
 
-VaultBI uses a Next.js frontend, a FastAPI backend, and a PostgreSQL database. This setup is for the private synthetic-data pilot.
+VaultBI turns payment questions into governed PostgreSQL analyses. The workspace links charts, exact figures, and execution receipts. This pilot uses synthetic data.
+
+- **Try the demo.** Open `/demo` on the running site. Pick a settlement question, compare the chart with the table, and inspect the sample receipt. The guided demo works with only the frontend running.
+- **Run VaultBI.** Use the Codespaces quickstart below to try the full app with synthetic accounts and an optional live planning model.
+- **Explore the code.** `frontend/` contains the Next.js site, workspaces, and same-origin API proxy. `backend/app/` contains FastAPI, auth, the planner, SQL validation, and result formatting. `db/migrations/` contains the PostgreSQL schema, roles, and tenant policies. `assets/` contains project artwork.
+
+The browser talks to Next.js, which proxies authenticated requests to FastAPI. The API checks tenant and role scope, screens model inputs, and validates proposed SQL with `pglast`. PostgreSQL executes permitted read-only analyses. FastAPI formats results and creates the receipt and any permitted CSV.
 
 ## Run in GitHub Codespaces
 
-Run the backend and frontend from the repository root in separate Bash terminals.
+Use Python 3.12 or 3.13, Node.js 24, and an isolated PostgreSQL 18 instance for this synthetic workspace.
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+test -f .env || cp .env.example .env
+nvm install 24
+npx --yes pnpm@12.14.0 --dir frontend install --frozen-lockfile
+```
+
+If Python reports that `ensurepip` is missing in Codespaces, install `python3.12-venv` in the Codespace and recreate the virtual environment. If pnpm lists blocked install scripts, review the named dependencies in the lockfile before approving their builds and rerunning the install.
+
+Configure the repository-root `.env` privately before starting the servers.
+
+| Setting | Value for the synthetic workspace |
+|---|---|
+| `DATABASE_URL_DIRECT` | Direct owner connection for migration and seed commands |
+| `DATABASE_URL_RUNTIME` | Connection for your dedicated API login after it is granted `vaultbi_api` |
+| `DEFAULT_TENANT_ID` | The workspace UUID used for seed data, sign-in, and optional planning |
+| `JWT_SECRET_KEY`, `OTP_HMAC_SECRET` | Two distinct random secrets. Generate each locally with `python -c 'import secrets; print(secrets.token_urlsafe(32))'` |
+| `APP_PUBLIC_ORIGIN` | The frontend's forwarded HTTPS origin, without a trailing path |
+| `EMAIL_OTP_PROVIDER` | `console` for private development. Use a configured sender for real delivery |
+| `LLM_MODE`, `LLM_SYNTHETIC_TENANTS`, `GROQ_API_KEY` | Optional live planning settings described below |
+
+For a fresh database, run the migrations, grant `vaultbi_api` to the dedicated login you provisioned, then seed the workspace and its accounts. In the grant example, use the name of your actual API login.
+
+```bash
+source .venv/bin/activate
+python -m app.db.migrate
+```
+
+```sql
+GRANT vaultbi_api TO vaultbi_runtime WITH INHERIT TRUE, SET TRUE;
+```
+
+```bash
+python -m app.ingestion.verified_importer --rich-trends
+python -m app.auth.bootstrap --username pilot_admin --email pilot_admin@example.com --seed-demo
+```
+
+Use the bootstrap prompts to set your own passwords. For an existing database, apply only its pending migrations using the direct owner connection. Confirm the target branch and database before applying them.
+
+Run the backend and frontend from the repository root in separate Bash terminals. For the guided demo alone, start the frontend and open `/demo` on port 3000.
 
 ```bash
 source .venv/bin/activate
@@ -19,7 +68,12 @@ FASTAPI_INTERNAL_URL=http://127.0.0.1:8000 npx --yes pnpm@12.14.0 --dir frontend
 
 Check the database-backed API with `curl -fsS http://127.0.0.1:8000/healthz`, then open private forwarded port 3000. Use `/login` for the regular workspace and `/admin/login` for administrators. Sign out before switching portal or account in the same browser.
 
-Keep these settings in the private repository-root `.env` or in deployment secrets. Use the restricted pooled login in `DATABASE_URL_RUNTIME` and reserve the direct owner connection for isolated migration and setup work.
+| Workspace | Where to start |
+|---|---|
+| Finance Analyst | Open Overview, inspect settled volume by currency, then use Copilot to inspect a receipt. |
+| Compliance Officer | Open Review Queue. Review evidence for a pending analysis or inspect a recent decision. |
+| Executive Viewer | Open the workspace and inspect eligible aggregate KPIs. |
+| Administrator | Open Command Overview, then use Users & Access, Governance, or Model Studio. |
 
 ## Verify the admin access migration
 
@@ -30,10 +84,10 @@ source .venv/bin/activate
 python -m pytest tests/phase1/test_sql_migrations_static.py tests/phase1/test_db_roles_and_rls.py tests/phase2/test_auth_neon_e2e.py tests/phase2/test_runtime_and_reporting.py tests/phase3 -q
 ```
 
-After the isolated checks pass, apply only the pending migration on an existing pilot database that already has migrations 001–007. Verify the owner connection's branch and database before this command. Supply the direct owner connection details without a password in `vaultbi_conn`.
+Migration `008` introduces admin invitations, `009` introduces published Model Studio guidance, and `010` introduces verified role changes. After the isolated checks pass, apply only the pending files, in order. The example applies `010` to a database that already has `001` through `009`. Supply the direct owner connection details without a password in `vaultbi_conn`.
 
 ```bash
-psql -X -W "$vaultbi_conn" -v ON_ERROR_STOP=1 --single-transaction -f db/migrations/008_account_access.sql
+psql -X -W "$vaultbi_conn" -v ON_ERROR_STOP=1 --single-transaction -f db/migrations/010_role_change_approval.sql
 ```
 
 Restart the backend. Set `REFRESH_TOKEN_TTL_DAYS=30` for the pilot if its existing environment sets a shorter value. Older sessions can expire on their original schedule until renewed through user activity or a fresh sign-in.
@@ -52,13 +106,18 @@ Sign in as an allowlisted administrator and open **Model Studio → Coaching & E
 
 The evaluator uses two fixed settlement fixtures and a variation of each amount. It checks the draft SQL and role permissions locally. Published guidance can inform matching questions when the synthetic pilot provider is configured. Keep private feedback and source metadata in Studio. Under **Approved Sources**, register only references whose publisher, version, and permitted use you have reviewed. **Context Metadata** lists roles, activity counts, statuses, and timestamps.
 
-Run the isolated database checks before applying migration `009_model_studio_guidance.sql` to a synthetic pilot that already has migrations 001–008. Confirm the direct owner connection's Neon branch and database first.
+## Connect the optional Groq model
+
+Set the following in the backend environment. Use the UUID of your synthetic workspace and enter your own key privately in Codespaces secrets or the ignored `.env`.
 
 ```bash
-psql -X -W "$vaultbi_conn" -v ON_ERROR_STOP=1 --single-transaction -f db/migrations/009_model_studio_guidance.sql
+LLM_MODE=synthetic_pilot
+LLM_SYNTHETIC_TENANTS=<synthetic-workspace-uuid>
+GROQ_API_KEY=<your-groq-api-key>
+GROQ_SQL_MODEL=openai/gpt-oss-120b
 ```
 
-Restart the backend and check `/healthz`. To evaluate live planning separately, configure `GROQ_API_KEY`, `LLM_MODE=synthetic_pilot`, and `LLM_SYNTHETIC_TENANTS` privately and run the default model check under **Provider Health**. The check examines a structured plan and expected view for one fixed synthetic question. Use matching synthetic Copilot questions to evaluate end-to-end answer quality.
+Restart FastAPI and confirm that Copilot lists the model. Sign in as an administrator and open **Model Studio → Provider Health** to verify a fixed synthetic request. To check the full path, run a known settlement question and compare its table and receipt against the synthetic data, then inspect the CSV with an export-enabled role. If Copilot shows **No model enabled**, check the tenant UUID and the backend environment. If the model appears and the provider check fails, use the failure status in Provider Health. `LLM_MODE=off` disables remote planning. The guided demo uses a bundled fixture in either mode.
 
 ## Windows terminal
 

@@ -3,7 +3,7 @@ const adminPages = new Set([
 ]);
 const userPages = new Set(["/workspace", "/profile"]);
 const fallbackPages = new Set([
-  "/", "/about", "/features", "/workflow", "/security", "/legal/terms", "/legal/privacy", "/legal/copyright",
+  "/", "/about", "/features", "/workflow", "/security", "/demo", "/legal/terms", "/legal/privacy", "/legal/copyright",
   "/login", "/signup", "/verify-otp", "/workspace", "/profile", "/admin/login", "/admin/setup", "/admin/accept-invitation",
 ]);
 

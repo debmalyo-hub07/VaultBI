@@ -57,7 +57,8 @@ export function WorkspaceShell({
   const [logoutError, setLogoutError] = useState(false);
   const { theme, toggleTheme } = useTheme();
 
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>("copilot");
+  const isCompliance = role === "compliance_officer" && capabilities.canReviewApprovals;
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(isCompliance ? "approvals" : "copilot");
   const [financeView, setFinanceView] = useState<"overview" | "analysis">("overview");
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -98,14 +99,16 @@ export function WorkspaceShell({
       { key: "copilot", label: "BI Copilot" },
     ];
     if (capabilities.canReviewApprovals) {
-      items.push({
+      const queue: (typeof items)[number] = {
         key: "approvals",
         label: "Review Queue",
         badge: pendingApprovalsCount > 0 ? pendingApprovalsCount : undefined,
-      });
+      };
+      if (isCompliance) items.unshift(queue);
+      else items.push(queue);
     }
     return items;
-  }, [capabilities.canReviewApprovals, pendingApprovalsCount]);
+  }, [capabilities.canReviewApprovals, isCompliance, pendingApprovalsCount]);
 
   const loadFinanceOverview = useCallback(async () => {
     if (financeOverviewInFlight.current) return;
@@ -357,7 +360,7 @@ export function WorkspaceShell({
               updateAssistant((t) => ({
                 ...t,
                 safetyGate: ev.data,
-                status: ev.data.passed ? t.status : "blocked",
+                status: ev.data.passed ? t.status : ev.data.level === "LLM_ROUTER" ? "error" : "blocked",
               }));
               break;
             case "data-clarification":
@@ -743,9 +746,9 @@ export function WorkspaceShell({
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6 }}
               transition={{ duration: 0.2 }}
-              className="h-full overflow-y-auto"
+              className="aurora-surface h-full overflow-y-auto"
             >
-              <ReviewQueuePanel apiBase={apiBase} onPendingCountChange={setPendingApprovalsCount} />
+              <ReviewQueuePanel apiBase={apiBase} onPendingCountChange={setPendingApprovalsCount} complianceWorkspace={isCompliance} />
             </motion.div>
           )}
         </AnimatePresence>

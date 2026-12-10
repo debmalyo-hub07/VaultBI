@@ -68,7 +68,7 @@ export function LandingNavbar({
             {PRODUCT_LINKS.map(({ href, label }) => (
               <Link href={href} key={href} aria-current={pathname === href ? "page" : undefined} onClick={closeMenu}>{label}</Link>
             ))}
-            <Link href="/#sample-analysis" onClick={closeMenu}>Try the sample</Link>
+            <Link href="/demo" onClick={closeMenu}>Finance demo</Link>
             {!userAuthenticated && <Link href="/login" onClick={closeMenu}>Sign in</Link>}
             <Link href={adminPortal} onClick={closeMenu}>Admin portal</Link>
             <Link href={workspace} onClick={closeMenu} className="site-button site-primary">{workspaceLabel}</Link>
@@ -87,7 +87,9 @@ export function LandingNavbar({
           </button>
           <Link href={adminPortal} className="site-sign-in">Admin portal</Link>
           {!userAuthenticated && <Link href="/login" className="site-sign-in">Sign in</Link>}
-          <Link href={workspace} className="site-button site-primary site-desktop-cta">{workspaceLabel}</Link>
+          <Link href={userAuthenticated ? workspace : "/demo"} className="site-button site-primary site-desktop-cta">
+            {userAuthenticated ? workspaceLabel : "Finance demo"}
+          </Link>
         </div>
       </div>
     </header>
