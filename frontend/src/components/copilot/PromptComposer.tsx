@@ -1,10 +1,17 @@
 "use client";
 
-import { useId, useState, type FormEvent, type Ref } from "react";
-import { ArrowUpRight, ChevronDown, Command, Cpu, Sparkles, Square } from "lucide-react";
+import Link from "next/link";
+import { useEffect, useId, useRef, type Dispatch, type FormEvent, type SetStateAction } from "react";
+import { ArrowUpRight, ChevronDown, Command, Cpu, Info, Sparkles, Square } from "lucide-react";
 
 interface PromptComposerProps {
-  questionRef?: Ref<HTMLTextAreaElement>;
+  draft: string;
+  setDraft: Dispatch<SetStateAction<string>>;
+  focusRequest: number;
+  suggestedPrompt: string | null;
+  onKeepDraft: () => void;
+  onUseSuggestion: () => void;
+  modelSettingsHref?: string;
   isStreaming: boolean;
   disabled?: boolean;
   activeContextLabel: string | null;
@@ -26,7 +33,7 @@ const MODEL_LABELS = new Map([
 ]);
 
 export function PromptComposer({
-  questionRef,
+  draft, setDraft, focusRequest, suggestedPrompt, onKeepDraft, onUseSuggestion, modelSettingsHref,
   isStreaming,
   disabled,
   activeContextLabel,
@@ -41,25 +48,34 @@ export function PromptComposer({
   onStop,
   onOpenCommandPalette,
 }: PromptComposerProps) {
-  const [draft, setDraft] = useState("");
+  const questionRef = useRef<HTMLTextAreaElement>(null);
   const questionId = useId();
   const modelId = useId();
+  const modelStatusId = useId();
   const canSubmit = Boolean(selectedModel && draft.trim().length >= 2 && !disabled && !isStreaming);
   const modelPlaceholder = modelLoadFailed ? "Unable to load models"
     : models === null ? "Loading models…"
     : "No model enabled";
+  const modelStatus = modelLoadFailed ? "The model list couldn’t be loaded. You can keep editing your draft."
+    : models?.length === 0 ? "You can draft a question now. A workspace administrator can enable a planning model for analysis."
+    : null;
+
+  useEffect(() => {
+    if (!focusRequest) return;
+    const frame = requestAnimationFrame(() => questionRef.current?.focus({ preventScroll: true }));
+    return () => cancelAnimationFrame(frame);
+  }, [focusRequest]);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canSubmit) return;
     const question = draft.trim();
-    setDraft("");
     const accepted = await onSubmit(question);
-    if (!accepted) setDraft((current) => current || question);
+    if (accepted) setDraft((current) => current === draft ? "" : current);
   };
 
   return (
-    <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-3 sm:px-6">
+    <div className="composer-dock px-3 py-3 sm:px-6">
       <div className="mx-auto max-w-4xl space-y-2">
         {(activeContextLabel || onResetContext) && (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-muted)]">
@@ -79,7 +95,26 @@ export function PromptComposer({
         )}
         {contextNotice && <p role="status" className="text-xs text-[var(--text-secondary)]">{contextNotice}</p>}
 
-        <form onSubmit={handleSubmit} className="aurora-composer surface-light rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] px-3 py-2.5 shadow-sm">
+        <form onSubmit={handleSubmit} className="aurora-composer rounded-2xl border bg-[var(--bg-card)] px-3 py-2.5">
+          {modelStatus && (
+            <div id={modelStatusId} role="status" className="composer-model-status">
+              <Info size={15} aria-hidden />
+              <span>{modelStatus}</span>
+              {modelLoadFailed ? (
+                <button type="button" onClick={onRetryModels}>Retry models</button>
+              ) : modelSettingsHref && <Link href={modelSettingsHref}>Model Studio <ArrowUpRight size={13} aria-hidden /></Link>}
+            </div>
+          )}
+          {suggestedPrompt && (
+            <div className="composer-draft-choice">
+              <p role="status">Replace your current draft with this prompt?</p>
+              <blockquote>{suggestedPrompt}</blockquote>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" disabled={disabled || isStreaming} onClick={onUseSuggestion}>Use this prompt</button>
+                <button type="button" onClick={onKeepDraft}>Keep my draft</button>
+              </div>
+            </div>
+          )}
           <label htmlFor={questionId} className="block px-1 text-xs font-semibold text-[var(--text-secondary)]">Ask a question</label>
           <textarea
             id={questionId}
@@ -96,16 +131,17 @@ export function PromptComposer({
               event.currentTarget.form?.requestSubmit();
             }}
             placeholder={activeContextLabel ? "Ask a follow-up about this analysis…" : "Ask about settled volume or approval rates…"}
-            className="min-h-10 w-full resize-y rounded-lg bg-transparent px-1 py-2 text-base text-[var(--text-primary)] placeholder:text-[var(--text-muted)] [field-sizing:content] sm:text-sm"
+            className="composer-question min-h-10 w-full resize-none rounded-lg bg-transparent px-1 py-2 text-base text-[var(--text-primary)] placeholder:text-[var(--text-muted)] [field-sizing:content] sm:text-sm"
             style={{ maxHeight: "8rem" }}
           />
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+          <div className="composer-tools flex flex-wrap items-center justify-between gap-2 pt-2">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <div className="relative min-w-0 max-w-full">
                 <label htmlFor={modelId} className="sr-only">Planning model</label>
                 <Cpu aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--accent-primary)]" />
                 <select
                   id={modelId}
+                  aria-describedby={modelStatus ? modelStatusId : undefined}
                   value={selectedModel}
                   disabled={isStreaming || disabled || !models?.length}
                   onChange={(event) => onSelectModel(event.target.value)}
@@ -116,11 +152,6 @@ export function PromptComposer({
                 </select>
                 <ChevronDown aria-hidden className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
               </div>
-              {modelLoadFailed && (
-                <button type="button" onClick={onRetryModels} className="rounded-md px-1 py-2 text-xs text-[var(--accent-primary)] underline">
-                  Retry
-                </button>
-              )}
               <button
                 type="button"
                 onClick={onOpenCommandPalette}
@@ -138,6 +169,7 @@ export function PromptComposer({
               </button>
             ) : (
               <button type="submit" disabled={!canSubmit}
+                aria-describedby={modelStatus ? modelStatusId : undefined}
                 className="press-feedback group inline-flex min-h-10 items-center gap-2 rounded-lg bg-[var(--accent-primary)] px-3.5 text-xs font-semibold text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] disabled:opacity-50">
                 Run analysis
                 <ArrowUpRight className="h-4 w-4 motion-safe:transition-transform motion-safe:group-hover:translate-x-0.5 motion-safe:group-hover:-translate-y-0.5" aria-hidden />

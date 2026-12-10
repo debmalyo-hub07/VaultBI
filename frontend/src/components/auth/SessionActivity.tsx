@@ -2,9 +2,12 @@
 
 import { useEffect } from "react";
 
-export function SessionActivity({ admin = false }: { admin?: boolean }) {
+export function SessionActivity({ admin = false, expectedRole }: { admin?: boolean; expectedRole?: string }) {
   useEffect(() => {
     let lastActivity = 0;
+    let lastCheck = 0;
+    let checkInFlight = false;
+    const controller = new AbortController();
     const path = admin ? "/api/admin/auth/admin/activity" : "/api/proxy/auth/activity";
     const record = (event: Event) => {
       if (!event.isTrusted || document.visibilityState !== "visible" || Date.now() - lastActivity < 5 * 60_000) return;
@@ -16,6 +19,28 @@ export function SessionActivity({ admin = false }: { admin?: boolean }) {
         })
         .catch(() => { lastActivity = 0; });
     };
+    // Reads alone do not count as activity or extend the idle window.
+    const checkAccess = async () => {
+      if (document.visibilityState !== "visible" || checkInFlight || Date.now() - lastCheck < 3000) return;
+      checkInFlight = true;
+      lastCheck = Date.now();
+      try {
+        const response = await fetch("/api/session", { cache: "no-store", signal: controller.signal });
+        if (response.status === 401 || response.status === 403) window.location.reload();
+        if (!response.ok) return;
+        const { user } = (await response.json()) as { user?: { role?: string } };
+        if (expectedRole && user?.role && user.role !== expectedRole) window.location.reload();
+      } catch {
+        // Keep the current view during a transient backend or network outage.
+      } finally {
+        checkInFlight = false;
+      }
+    };
+    const interval = admin ? undefined : window.setInterval(() => void checkAccess(), 30_000);
+    if (!admin) {
+      window.addEventListener("focus", checkAccess);
+      document.addEventListener("visibilitychange", checkAccess);
+    }
     window.addEventListener("pointerdown", record, { passive: true });
     window.addEventListener("keydown", record);
     window.addEventListener("wheel", record, { passive: true });
@@ -23,8 +48,12 @@ export function SessionActivity({ admin = false }: { admin?: boolean }) {
       window.removeEventListener("pointerdown", record);
       window.removeEventListener("keydown", record);
       window.removeEventListener("wheel", record);
+      window.removeEventListener("focus", checkAccess);
+      document.removeEventListener("visibilitychange", checkAccess);
+      window.clearInterval(interval);
+      controller.abort();
     };
-  }, [admin]);
+  }, [admin, expectedRole]);
   return null;
 }
 

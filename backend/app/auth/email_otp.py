@@ -33,6 +33,7 @@ class EmailOtpSender(Protocol):
         username: str,
         otp_code: str,
         expires_minutes: int,
+        role_change: bool = False,
     ) -> str:
         """Deliver a 1-time verification code and return a provider receipt ID."""
 
@@ -47,7 +48,16 @@ def _mask_email(email: str) -> str:
     return f"{local[0]}***@{domain}"
 
 
-def _build_otp_message_text(*, username: str, otp_code: str, expires_minutes: int) -> tuple[str, str]:
+def _build_otp_message_text(
+    *, username: str, otp_code: str, expires_minutes: int, role_change: bool = False,
+) -> tuple[str, str]:
+    if role_change:
+        return (
+            "Confirm a VaultBI role reassignment",
+            f"Hello {username},\n\n"
+            f"Your one-time role change code is {otp_code}. It expires in {expires_minutes} minutes.\n"
+            "Only enter this code in VaultBI if you requested the role change. Do not share it.",
+        )
     subject = "Verify your Fintech BI Agent account (1-Time OTP)"
     body = (
         f"Hello {username},\n\n"
@@ -68,9 +78,11 @@ class ConsoleEmailOtpSender:
         username: str,
         otp_code: str,
         expires_minutes: int,
+        role_change: bool = False,
     ) -> str:
         masked = _mask_email(to_email)
-        banner = f"[DEV EMAIL OTP] to={masked} user={username} otp={otp_code} (expires in {expires_minutes}m)"
+        purpose = "DEV ROLE CHANGE OTP" if role_change else "DEV EMAIL OTP"
+        banner = f"[{purpose}] to={masked} user={username} otp={otp_code} (expires in {expires_minutes}m)"
         logger.warning(banner)
         logging.getLogger("uvicorn.error").info(banner)
         print(f"\n{banner}\n", flush=True)
@@ -123,11 +135,13 @@ class GmailRestOtpSender:
         username: str,
         otp_code: str,
         expires_minutes: int,
+        role_change: bool = False,
     ) -> str:
         subject, body = _build_otp_message_text(
             username=username,
             otp_code=otp_code,
             expires_minutes=expires_minutes,
+            role_change=role_change,
         )
         return self._send(to_email, subject, body)
 
@@ -173,11 +187,13 @@ class BrevoRestOtpSender:
         username: str,
         otp_code: str,
         expires_minutes: int,
+        role_change: bool = False,
     ) -> str:
         subject, body = _build_otp_message_text(
             username=username,
             otp_code=otp_code,
             expires_minutes=expires_minutes,
+            role_change=role_change,
         )
         return self._send(to_email, subject, body, username)
 

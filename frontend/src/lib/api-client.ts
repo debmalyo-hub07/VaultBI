@@ -313,14 +313,27 @@ export async function fetchAdminUserDashboard(userId: string): Promise<UserDashb
   });
 }
 
-export async function updateAdminUserRole(
+export function requestAdminRoleApproval(
   userId: string,
-  role: "admin" | "finance_analyst" | "compliance_officer" | "executive_viewer",
-  expectedRole?: AdminUserRecord["role"],
+  role: Exclude<AdminUserRecord["role"], "admin">,
+  expectedRole: AdminUserRecord["role"],
+  password: string,
+) {
+  return jsonFetch<{ challenge_id: string; expires_at: string; delivery: "email" | "console" }>(
+    `/api/admin/admin/users/${userId}/role/approval`,
+    { method: "POST", body: JSON.stringify({ role, expected_role: expectedRole, password }) },
+  );
+}
+
+export function updateAdminUserRole(
+  userId: string,
+  challengeId: string,
+  code: string,
+  confirmation: string,
 ) {
   return jsonFetch<{ status: string }>(`/api/admin/admin/users/${userId}/role`, {
     method: "PATCH",
-    body: JSON.stringify({ role, expected_role: expectedRole }),
+    body: JSON.stringify({ challenge_id: challengeId, code, confirmation }),
   });
 }
 

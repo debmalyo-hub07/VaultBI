@@ -37,7 +37,7 @@ def _lock_admin_access(conn: psycopg.Connection, tenant_id: uuid.UUID) -> None:
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"admin-access:{tenant_id}",))
 
 
-def _recheck_admin(conn: psycopg.Connection, actor: AuthenticatedUser, password: str) -> None:
+def confirm_admin_password(conn: psycopg.Connection, actor: AuthenticatedUser, password: str) -> None:
     row = conn.execute(
         """SELECT password_hash FROM auth_core.users WHERE user_id = %s AND tenant_id = %s
            AND role = 'admin' AND admin_allowed AND is_active AND is_verified FOR SHARE""",
@@ -120,7 +120,7 @@ def revoke_admin_invitation(
 ) -> None:
     with conn.transaction():
         _lock_admin_access(conn, actor.tenant_id)
-        _recheck_admin(conn, actor, password)
+        confirm_admin_password(conn, actor, password)
         _revoke_invitation(conn, actor, invitation_id)
 
 
@@ -135,7 +135,7 @@ def issue_admin_invitation(
     invitation_id = uuid.uuid4()
     with conn.transaction():
         _lock_admin_access(conn, actor.tenant_id)
-        _recheck_admin(conn, actor, password)
+        confirm_admin_password(conn, actor, password)
         if resend_id:
             prior = conn.execute(
                 """SELECT target_user_id, email, display_name, reason FROM auth_core.admin_invitations
@@ -286,7 +286,7 @@ def remove_admin_access(
 ) -> None:
     with conn.transaction():
         _lock_admin_access(conn, actor.tenant_id)
-        _recheck_admin(conn, actor, password)
+        confirm_admin_password(conn, actor, password)
         target = conn.execute(
             """SELECT 1 FROM auth_core.users WHERE user_id = %s AND tenant_id = %s AND role = 'admin'
                AND admin_allowed FOR UPDATE""",

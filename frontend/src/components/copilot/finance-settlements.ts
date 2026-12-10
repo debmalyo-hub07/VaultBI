@@ -38,6 +38,9 @@ export function settlementDays(rows: Array<Record<string, unknown>>, currency: s
 }
 
 export function settlementChart(days: SettlementDay[], currency: string) {
+  const dates = [...new Set(days.map(({ date }) => date))].sort();
+  const labelStep = Math.max(1, Math.ceil(dates.length / 5));
+  const tickDates = dates.filter((_, index) => index % labelStep === 0).map((date) => Date.parse(date));
   return {
     autosize: { type: "fit", contains: "padding" },
     width: "container",
@@ -47,7 +50,10 @@ export function settlementChart(days: SettlementDay[], currency: string) {
       ? { type: "area", line: { opacity: 1 }, point: { filled: true, size: 22, opacity: 1 }, opacity: .18 }
       : { type: "point", filled: true, size: 65 },
     encoding: {
-      x: { field: "date", type: "temporal", scale: { type: "utc" }, title: null, axis: { format: "%b %d", tickCount: 5, labelOverlap: true, grid: false } },
+      x: {
+        field: "date", type: "temporal", scale: { type: "utc" }, title: null,
+        axis: { format: "%b %d", values: tickDates, labelOverlap: true, grid: false },
+      },
       y: { field: "chartValue", type: "quantitative", title: null, axis: { format: "~s", tickCount: 5 } },
       tooltip: [
         { field: "date", type: "nominal", title: "Settlement date" },

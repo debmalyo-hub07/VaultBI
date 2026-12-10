@@ -104,10 +104,80 @@ body {
   box-shadow: inset 0 1px color-mix(in srgb, var(--surface-light) 42%, transparent);
 }
 
+.composer-dock {
+  border-top: 1px solid color-mix(in srgb, var(--border-subtle) 70%, transparent);
+  background: linear-gradient(180deg, var(--bg-canvas), var(--bg-surface));
+}
+.aurora-composer {
+  border-color: var(--border-subtle);
+  box-shadow: 0 8px 28px #06102520, inset 0 1px color-mix(in srgb, var(--surface-light) 24%, transparent);
+}
 .aurora-composer:focus-within {
+  border-color: var(--border-strong);
+  box-shadow: 0 8px 28px #06102520, inset 0 1px color-mix(in srgb, var(--surface-light) 35%, transparent);
+}
+.aurora-composer:has(.composer-question:focus-visible) {
   border-color: var(--accent-primary);
-  box-shadow: 0 0 24px color-mix(in srgb, var(--accent-primary) 18%, transparent),
-    inset 0 1px color-mix(in srgb, var(--surface-light) 54%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-primary) 25%, transparent), 0 8px 28px #06102530;
+}
+.composer-question:focus-visible { outline: none; }
+.composer-tools { border-top: 1px solid color-mix(in srgb, var(--border-subtle) 65%, transparent); }
+.composer-model-status, .composer-draft-choice {
+  margin-bottom: .7rem;
+  padding: .65rem .75rem;
+  border-radius: .68rem;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  font-size: .79rem;
+}
+.composer-model-status { display: flex; align-items: flex-start; gap: .5rem; flex-wrap: wrap; }
+.composer-model-status svg { margin-top: .12rem; flex: none; color: var(--accent-primary); }
+.composer-model-status span { flex: 1 1 12rem; }
+.composer-model-status :is(a, button) {
+  color: var(--accent-primary);
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  gap: .2rem;
+}
+.composer-model-status :is(a, button):hover { text-decoration: underline; }
+.composer-draft-choice { display: grid; gap: .48rem; }
+.composer-draft-choice blockquote { font-style: italic; color: var(--text-primary); }
+.composer-draft-choice button {
+  border-radius: .45rem;
+  border: 1px solid var(--border-strong);
+  padding: .33rem .56rem;
+  color: var(--text-primary);
+  background: var(--bg-card);
+}
+.composer-draft-choice button:first-child { background: var(--accent-primary); color: var(--accent-primary-fg); }
+.composer-draft-choice button:disabled { opacity: .55; }
+.prompt-search {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+  padding: .58rem .75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: .72rem;
+  background: var(--bg-surface);
+  color: var(--text-muted);
+}
+.prompt-search:focus-within { border-color: var(--accent-primary); }
+.prompt-search input { flex: 1; min-width: 0; color: var(--text-primary); }
+.prompt-search input:focus-visible { outline: none; }
+.prompt-options { max-height: 44dvh; overflow-y: auto; padding: .2rem; }
+.prompt-choice { cursor: pointer; }
+.prompt-choice:hover { border-color: var(--border-strong); background: var(--bg-elevated); }
+.overview-chart-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .55rem; }
+.overview-chart-toolbar select {
+  max-width: 100%;
+  min-height: 2rem;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  border-radius: .55rem;
+  padding: .25rem .5rem;
+  font-size: .78rem;
 }
 
 .status-success {
@@ -126,20 +196,21 @@ body {
 
 @media (prefers-reduced-motion: no-preference) {
   .aurora-composer { transition: border-color 140ms ease-out, box-shadow 190ms ease-out; }
+  .prompt-choice { transition: background-color 160ms ease-out, border-color 160ms ease-out, translate 160ms ease-out; }
+  .prompt-choice:hover { translate: 0 -2px; }
+  .prompt-dialog[open] { animation: prompt-appear 180ms cubic-bezier(.19,.75,.28,1) both; }
+  .chart-content-ready { animation: plot-appear 200ms ease-out both; }
   .press-feedback { transition: scale 140ms ease-out, background-color 150ms ease-out; }
   .press-feedback:active:not(:disabled) { scale: .97; }
   .brand-mark { transition: transform 200ms ease-out, filter 200ms ease-out; }
   a:is(:hover, :focus-visible) .brand-mark { transform: translateY(-2px); }
-  .motion-chart { animation: chart-appear 270ms cubic-bezier(.19,.75,.28,1) both; transform-origin: 50% 100%; }
   .motion-sample-bar { animation: sample-bar-appear 300ms cubic-bezier(.19,.75,.28,1) both; transform-origin: left; }
   .motion-result { animation: result-appear 240ms cubic-bezier(.19,.75,.28,1) both; }
   .receipt-dialog[open] { animation: receipt-appear 225ms cubic-bezier(.19,.75,.28,1) both; }
 }
 
-@keyframes chart-appear {
-  from { scale: 1 .96; opacity: .65; }
-  to { scale: 1 1; opacity: 1; }
-}
+@keyframes prompt-appear { from { opacity: 0; translate: 0 8px; } to { opacity: 1; translate: 0 0; } }
+@keyframes plot-appear { from { opacity: .62; } to { opacity: 1; } }
 
 @keyframes sample-bar-appear {
   from { scale: .76 1; }

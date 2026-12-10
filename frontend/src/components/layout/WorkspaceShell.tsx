@@ -80,6 +80,9 @@ export function WorkspaceShell({
   const [modelLoadFailed, setModelLoadFailed] = useState(false);
   const [chosenModel, setChosenModel] = useState("");
   const [modelReload, setModelReload] = useState(0);
+  const [draft, setDraft] = useState("");
+  const [suggestedPrompt, setSuggestedPrompt] = useState<string | null>(null);
+  const [composerFocus, setComposerFocus] = useState(0);
   const selectedModel = models?.includes(chosenModel) ? chosenModel : models?.[0] ?? "";
 
   const abortRef = useRef<AbortController | null>(null);
@@ -87,7 +90,6 @@ export function WorkspaceShell({
   const generationRef = useRef(0);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const financeOverviewInFlight = useRef(false);
-  const financeQuestionRef = useRef<HTMLTextAreaElement>(null);
   const financeDialogRef = useRef<HTMLDialogElement>(null);
   const financeMenuTriggerRef = useRef<HTMLButtonElement>(null);
 
@@ -198,9 +200,19 @@ export function WorkspaceShell({
 
   const openFinanceCopilot = () => {
     setFinanceView("analysis");
-    window.requestAnimationFrame(() => {
-      if (window.matchMedia("(pointer: fine)").matches) financeQuestionRef.current?.focus({ preventScroll: true });
-    });
+    if (window.matchMedia("(pointer: fine)").matches) setComposerFocus((version) => version + 1);
+  };
+
+  const useStarterPrompt = (prompt: string) => {
+    setActiveTab("copilot");
+    if (isFinance) setFinanceView("analysis");
+    if (draft.trim() && draft.trim() !== prompt) {
+      setSuggestedPrompt(prompt);
+      return;
+    }
+    setDraft(prompt);
+    setSuggestedPrompt(null);
+    setComposerFocus((version) => version + 1);
   };
 
   const handleSelectThread = async (threadId: string) => {
@@ -454,7 +466,7 @@ export function WorkspaceShell({
     <div
       className={`${isFinance ? "finance-shell " : ""}flex ${embedded ? "h-full" : "h-dvh"} flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)] overflow-hidden`}
     >
-      {!embedded && <SessionActivity />}
+      {!embedded && <SessionActivity expectedRole={role} />}
       {logoutError && <p role="alert" className="px-5 py-2 text-xs text-[var(--accent-danger)]">Sign-out failed. Try again.</p>}
       {/* Unified Header (hidden when embedded inside Admin Command Console) */}
       {!embedded && (
@@ -661,7 +673,7 @@ export function WorkspaceShell({
                           <section className="finance-card finance-analysis-starters" aria-label="Suggested questions">
                             <h2>Suggested questions</h2>
                             {overview?.starter_prompts.map((prompt) => (
-                              <button type="button" key={prompt} onClick={() => void handleSendPrompt(prompt)}>
+                              <button type="button" key={prompt} onClick={() => useStarterPrompt(prompt)}>
                                 <span>{prompt}</span><ArrowUpRight size={16} aria-hidden />
                               </button>
                             ))}
@@ -672,7 +684,7 @@ export function WorkspaceShell({
                           overview={overview}
                           loading={overviewLoading}
                           onRetry={() => void loadInitialData()}
-                          onRunPrompt={(prompt) => void handleSendPrompt(prompt)}
+                          onSelectPrompt={useStarterPrompt}
                         />
                       )
                     ) : (
@@ -691,7 +703,21 @@ export function WorkspaceShell({
                 </div>
 
                 <PromptComposer
-                  questionRef={isFinance ? financeQuestionRef : undefined}
+                  draft={draft}
+                  setDraft={setDraft}
+                  focusRequest={composerFocus}
+                  suggestedPrompt={suggestedPrompt}
+                  onKeepDraft={() => {
+                    setSuggestedPrompt(null);
+                    setComposerFocus((version) => version + 1);
+                  }}
+                  onUseSuggestion={() => {
+                    if (!suggestedPrompt) return;
+                    setDraft(suggestedPrompt);
+                    setSuggestedPrompt(null);
+                    setComposerFocus((version) => version + 1);
+                  }}
+                  modelSettingsHref={apiBase === "/api/admin" ? "/admin/model-studio" : undefined}
                   isStreaming={isStreaming}
                   disabled={threadLoading || resettingContext}
                   activeContextLabel={activeContextLabel}
@@ -732,12 +758,12 @@ export function WorkspaceShell({
         onClose={() => setDrawerProvenance(null)}
       />
 
-      <CommandPalette
+      {commandOpen && <CommandPalette
         open={commandOpen}
         prompts={overview?.starter_prompts ?? []}
         onClose={() => setCommandOpen(false)}
-        onSelectPrompt={(prompt) => void handleSendPrompt(prompt)}
-      />
+        onSelectPrompt={useStarterPrompt}
+      />}
     </div>
   );
 }
