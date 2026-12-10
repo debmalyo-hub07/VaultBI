@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { ArrowRight, ChartNoAxesCombined, ReceiptText, Sparkles } from "lucide-react";
 import { ProductIntro } from "@/components/landing/ProductIntro";
+import { SiteScene } from "@/components/landing/SiteScene";
 
 export const metadata: Metadata = {
   title: "Features | VaultBI",
@@ -23,8 +24,8 @@ export default function FeaturesPage() {
           <a href="#copilot">Copilot</a><a href="#verification">Charts and receipts</a><a href="#workspaces">Workspaces</a>
         </nav>
       </ProductIntro>
-      <div className="site-wrap site-section site-detail-stack">
-        <section id="copilot" className="site-detail-grid site-reveal">
+      <SiteScene chapter="network" id="copilot" className="site-chapter-section">
+        <div className="site-wrap site-section site-detail-grid site-reveal">
           <div className="site-section-heading">
             <Sparkles size={25} aria-hidden />
             <h2>Ask follow-up questions in context</h2>
@@ -36,8 +37,10 @@ export default function FeaturesPage() {
             <p>“Same period, by merchant.”</p>
             <dl><div><dt>Metric</dt><dd>Settled volume</dd></div><div><dt>Currency</dt><dd>USD</dd></div></dl>
           </div>
-        </section>
-        <section id="verification" className="site-detail-grid site-reveal">
+        </div>
+      </SiteScene>
+      <SiteScene chapter="analysis" id="verification" className="site-chapter-section">
+        <div className="site-wrap site-section site-detail-grid site-reveal">
           <div className="site-section-heading">
             <ReceiptText size={25} aria-hidden />
             <h2>Inspect the result and its receipt</h2>
@@ -48,15 +51,17 @@ export default function FeaturesPage() {
             <li>Result tables show the data returned for the selected scope.</li>
             <li>CSV availability depends on your role and the run.</li>
           </ul>
-        </section>
-        <section id="workspaces" className="site-reveal">
+        </div>
+      </SiteScene>
+      <SiteScene chapter="receipt" id="workspaces" className="site-chapter-section">
+        <div className="site-wrap site-section site-reveal">
           <div className="site-section-heading"><ChartNoAxesCombined size={25} aria-hidden /><h2>Four roles, four sets of permissions</h2></div>
           <div className="site-info-grid">
             {ROLES.map(([role, detail]) => <article key={role}><h3>{role}</h3><p>{detail}</p></article>)}
           </div>
-        </section>
-        <Link className="site-text-link" href="/workflow">Follow an analysis through the workflow <ArrowRight size={17} aria-hidden /></Link>
-      </div>
+          <Link className="site-text-link mt-4" href="/workflow">Follow an analysis through the workflow <ArrowRight size={17} aria-hidden /></Link>
+        </div>
+      </SiteScene>
     </>
   );
 }

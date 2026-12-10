@@ -82,6 +82,34 @@ body {
     var(--bg-canvas);
 }
 
+.auth-entry-surface {
+  background:
+    radial-gradient(ellipse 35% 65% at 2% 19%, var(--aurora-blue), transparent),
+    radial-gradient(ellipse 33% 64% at 100% 100%, var(--aurora-violet), transparent),
+    var(--bg-canvas);
+}
+
+.auth-entry-card {
+  box-shadow: 0 20px 56px #06112649, 0 0 46px color-mix(in srgb, var(--series-2) 15%, transparent);
+}
+
+.auth-entry-art {
+  min-height: min(52vh, 28rem); width: min(100%, 35rem); margin: 1.4rem auto;
+  border: 1px solid #7587b166; border-radius: 1.25rem; overflow: hidden;
+  background: radial-gradient(ellipse at 39% 35%, #2b4381, transparent 71%),
+    radial-gradient(ellipse at 83% 75%, #4a316b, transparent 63%), #10192e;
+}
+
+.finance-workspace { position: relative; isolation: isolate; background: var(--bg-canvas); }
+.finance-workspace::before {
+  content: ""; position: absolute; inset: 0 0 auto; z-index: -1; height: 19rem; pointer-events: none;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--series-1) 13%, transparent) 1px, transparent 1px),
+    linear-gradient(0deg, color-mix(in srgb, var(--series-1) 13%, transparent) 1px, transparent 1px),
+    radial-gradient(ellipse at 84% 0%, color-mix(in srgb, var(--aurora-blue) 56%, transparent), transparent 69%);
+  background-size: 3rem 3rem, 3rem 3rem, auto;
+  mask-image: radial-gradient(ellipse at 86% 3%, #000, transparent 80%);
+}
+
 .surface-light {
   box-shadow: inset 0 1px color-mix(in srgb, var(--surface-light) 42%, transparent);
 }

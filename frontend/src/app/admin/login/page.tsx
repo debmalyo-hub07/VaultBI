@@ -57,12 +57,12 @@ export default function AdminLoginPage() {
   }
 
   return (
-    <div className="aurora-surface flex min-h-dvh flex-col items-center justify-center px-4 py-10">
+    <div className="auth-entry-surface flex min-h-dvh flex-col items-center justify-center px-4 py-10">
       <motion.div
         initial={{ opacity: 0, y: 12 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.35 }}
-        className="surface-light w-full max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-6 shadow-2xl sm:p-8"
+        className="auth-entry-card surface-light w-full max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-6 sm:p-8"
       >
         <div className="mb-6 flex items-center justify-between">
           <Link href="/" className="flex items-center gap-2 text-sm font-bold text-[var(--text-primary)]">

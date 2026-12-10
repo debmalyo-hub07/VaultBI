@@ -37,6 +37,7 @@ import { CommandPalette } from "./CommandPalette";
 
 interface WorkspaceShellProps {
   username: string;
+  role?: string;
   capabilities: SessionCapabilities;
   apiBase?: "/api/proxy" | "/api/admin";
   embedded?: boolean;
@@ -46,10 +47,12 @@ type WorkspaceTab = "copilot" | "approvals";
 
 export function WorkspaceShell({
   username,
+  role,
   capabilities,
   apiBase = "/api/proxy",
   embedded = false,
 }: WorkspaceShellProps) {
+  const isFinance = role === "finance_analyst";
   const [logoutError, setLogoutError] = useState(false);
   const { theme, toggleTheme } = useTheme();
 
@@ -470,7 +473,7 @@ export function WorkspaceShell({
           {activeTab === "copilot" && (
             <motion.div
               key="copilot"
-              initial={{ opacity: 0, y: 6 }}
+              initial={isFinance ? false : { opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6 }}
               transition={{ duration: 0.2 }}
@@ -526,7 +529,7 @@ export function WorkspaceShell({
 
               {/* Center Feed + Composer */}
               <div className="flex flex-1 flex-col overflow-hidden">
-                <div className="aurora-surface flex-1 overflow-y-auto px-3 py-5 sm:px-6 sm:py-7">
+                <div className={`${isFinance ? "finance-workspace" : "aurora-surface"} flex-1 overflow-y-auto px-3 py-5 sm:px-6 sm:py-7`}>
                   <div className="mx-auto max-w-4xl space-y-5">
                     {turns.length === 0 ? (
                       <OverviewDashboard

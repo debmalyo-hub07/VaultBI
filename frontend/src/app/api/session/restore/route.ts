@@ -13,7 +13,8 @@ export async function GET(request: NextRequest) {
   const signIn = portal === "admin" ? "/admin/login" : "/login";
   const destination = session.status === "authenticated" ? page : session.status === "backend_unavailable"
     ? `/session/reconnect?${params}` : params.get("from") ?? signIn;
-  const response = NextResponse.redirect(new URL(destination, request.url));
+  // The browser keeps the current origin even when the framework normalizes the request host.
+  const response = new NextResponse(null, { status: 307, headers: { Location: destination } });
   response.headers.set("Cache-Control", "private, no-store");
   if (session.status === "authenticated") {
     for (const cookie of session.rotatedCookies) response.headers.append("Set-Cookie", cookie);

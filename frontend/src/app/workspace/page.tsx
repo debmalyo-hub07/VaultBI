@@ -21,6 +21,7 @@ export default async function WorkspacePage() {
   return (
     <WorkspaceShell
       username={session.user.username}
+      role={session.user.role}
       capabilities={session.capabilities}
       apiBase="/api/proxy"
     />
