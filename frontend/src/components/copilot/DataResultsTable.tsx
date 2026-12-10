@@ -9,6 +9,7 @@ import {
   getSortedRowModel,
   useReactTable,
   type ColumnDef,
+  type SortingFn,
   type SortingState,
 } from "@tanstack/react-table";
 import { ArrowUpDown, Search } from "lucide-react";
@@ -16,9 +17,10 @@ import { ArrowUpDown, Search } from "lucide-react";
 interface DataResultsTableProps {
   columns: string[];
   rows: Array<Record<string, unknown>>;
+  columnSorting?: Record<string, SortingFn<Record<string, unknown>>>;
 }
 
-export function DataResultsTable({ columns, rows }: DataResultsTableProps) {
+export function DataResultsTable({ columns, rows, columnSorting }: DataResultsTableProps) {
   const [sorting, setSorting] = useState<SortingState>([]);
   const [globalFilter, setGlobalFilter] = useState("");
   const numericColumns = useMemo(() => new Set(columns.filter((column) => {
@@ -32,6 +34,7 @@ export function DataResultsTable({ columns, rows }: DataResultsTableProps) {
     () =>
       columns.map((colKey) => ({
         accessorKey: colKey,
+        sortingFn: columnSorting?.[colKey] ?? "auto",
         header: () => colKey.replaceAll("_", " "),
         cell: (info) => {
           const val = info.getValue();
@@ -39,7 +42,7 @@ export function DataResultsTable({ columns, rows }: DataResultsTableProps) {
           return String(val);
         },
       })),
-    [columns],
+    [columns, columnSorting],
   );
 
   const table = useReactTable({

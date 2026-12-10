@@ -100,16 +100,6 @@ body {
     radial-gradient(ellipse at 83% 75%, #4a316b, transparent 63%), #10192e;
 }
 
-.finance-workspace { position: relative; isolation: isolate; background: var(--bg-canvas); }
-.finance-workspace::before {
-  content: ""; position: absolute; inset: 0 0 auto; z-index: -1; height: 19rem; pointer-events: none;
-  background: linear-gradient(90deg, color-mix(in srgb, var(--series-1) 13%, transparent) 1px, transparent 1px),
-    linear-gradient(0deg, color-mix(in srgb, var(--series-1) 13%, transparent) 1px, transparent 1px),
-    radial-gradient(ellipse at 84% 0%, color-mix(in srgb, var(--aurora-blue) 56%, transparent), transparent 69%);
-  background-size: 3rem 3rem, 3rem 3rem, auto;
-  mask-image: radial-gradient(ellipse at 86% 3%, #000, transparent 80%);
-}
-
 .surface-light {
   box-shadow: inset 0 1px color-mix(in srgb, var(--surface-light) 42%, transparent);
 }

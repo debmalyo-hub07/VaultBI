@@ -1,9 +1,10 @@
 "use client";
 
-import { useId, useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent, type Ref } from "react";
 import { ArrowUpRight, ChevronDown, Command, Cpu, Sparkles, Square } from "lucide-react";
 
 interface PromptComposerProps {
+  questionRef?: Ref<HTMLTextAreaElement>;
   isStreaming: boolean;
   disabled?: boolean;
   activeContextLabel: string | null;
@@ -25,6 +26,7 @@ const MODEL_LABELS = new Map([
 ]);
 
 export function PromptComposer({
+  questionRef,
   isStreaming,
   disabled,
   activeContextLabel,
@@ -81,6 +83,7 @@ export function PromptComposer({
           <label htmlFor={questionId} className="block px-1 text-xs font-semibold text-[var(--text-secondary)]">Ask a question</label>
           <textarea
             id={questionId}
+            ref={questionRef}
             value={draft}
             rows={1}
             maxLength={2000}

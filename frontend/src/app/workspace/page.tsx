@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import { BackendReconnectCard } from "@/components/auth/BackendReconnectCard";
 import { WorkspaceShell } from "@/components/layout/WorkspaceShell";
 import { redirectActivePortal, resolvePortalSession } from "@/lib/server-session";
+import "@/components/layout/finance-workspace.css";
 
 export const dynamic = "force-dynamic";
 
