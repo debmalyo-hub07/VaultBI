@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Menu, Moon, Pause, Play, Sun } from "lucide-react";
+import { ArrowUpRight, Menu, Moon, Pause, Play, Sun } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { useTheme } from "@/components/theme-provider";
 import { VaultBrand } from "@/components/VaultBrand";
@@ -15,21 +15,12 @@ const PRODUCT_LINKS = [
   { href: "/security", label: "Security" },
 ] as const;
 
-export function LandingNavbar({
-  userAuthenticated,
-  adminAuthenticated,
-}: {
-  userAuthenticated: boolean;
-  adminAuthenticated: boolean;
-}) {
+export function LandingNavbar({ workspaceLabel }: { workspaceLabel?: string }) {
   const { theme, toggleTheme } = useTheme();
   const effects = useSiteEffects();
   const pathname = usePathname();
   const menu = useRef<HTMLDetailsElement>(null);
   const header = useRef<HTMLElement>(null);
-  const workspace = userAuthenticated ? "/workspace" : "/signup";
-  const adminPortal = adminAuthenticated ? "/admin" : "/admin/login";
-  const workspaceLabel = userAuthenticated ? "Open workspace" : "Get started";
   const closeMenu = () => {
     if (menu.current) menu.current.open = false;
   };
@@ -68,10 +59,18 @@ export function LandingNavbar({
             {PRODUCT_LINKS.map(({ href, label }) => (
               <Link href={href} key={href} aria-current={pathname === href ? "page" : undefined} onClick={closeMenu}>{label}</Link>
             ))}
-            <Link href="/demo" onClick={closeMenu}>Finance demo</Link>
-            {!userAuthenticated && <Link href="/login" onClick={closeMenu}>Sign in</Link>}
-            <Link href={adminPortal} onClick={closeMenu}>Admin portal</Link>
-            <Link href={workspace} onClick={closeMenu} className="site-button site-primary">{workspaceLabel}</Link>
+            {workspaceLabel ? (
+              <Link href="/workspace" onClick={closeMenu} className="site-button site-primary site-mobile-workspace">
+                {workspaceLabel}<ArrowUpRight size={16} aria-hidden />
+              </Link>
+            ) : (
+              <>
+                <Link href="/demo" onClick={closeMenu}>Finance demo</Link>
+                <Link href="/login" onClick={closeMenu}>Sign in</Link>
+                <Link href="/admin/login" onClick={closeMenu}>Admin portal</Link>
+                <Link href="/signup" onClick={closeMenu} className="site-button site-primary">Get started</Link>
+              </>
+            )}
           </nav>
         </details>
         <div className="site-nav-actions">
@@ -85,11 +84,17 @@ export function LandingNavbar({
             {effects.enabled ? <Pause size={17} aria-hidden /> : <Play size={17} aria-hidden />}
             <span>{effects.reduced ? "Effects paused" : effects.enabled ? "Pause effects" : "Resume effects"}</span>
           </button>
-          <Link href={adminPortal} className="site-sign-in">Admin portal</Link>
-          {!userAuthenticated && <Link href="/login" className="site-sign-in">Sign in</Link>}
-          <Link href={userAuthenticated ? workspace : "/demo"} className="site-button site-primary site-desktop-cta">
-            {userAuthenticated ? workspaceLabel : "Finance demo"}
-          </Link>
+          {workspaceLabel ? (
+            <Link href="/workspace" className="site-button site-primary site-desktop-cta">
+              {workspaceLabel}<ArrowUpRight size={16} aria-hidden />
+            </Link>
+          ) : (
+            <>
+              <Link href="/admin/login" className="site-sign-in">Admin portal</Link>
+              <Link href="/login" className="site-sign-in">Sign in</Link>
+              <Link href="/demo" className="site-button site-primary site-desktop-cta">Finance demo</Link>
+            </>
+          )}
         </div>
       </div>
     </header>

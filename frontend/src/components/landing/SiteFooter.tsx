@@ -8,7 +8,7 @@ const GROUPS = [
   { title: "Legal", links: [["Terms of use", "/legal/terms"], ["Privacy & cookies", "/legal/privacy"], ["Copyright & notices", "/legal/copyright"]] },
 ] as const;
 
-export function SiteFooter() {
+export function SiteFooter({ workspaceLabel }: { workspaceLabel?: string }) {
   return (
     <SiteScene as="footer" chapter="quiet" className="site-footer">
       <div className="site-wrap">
@@ -20,7 +20,8 @@ export function SiteFooter() {
           {GROUPS.map(({ title, links }) => (
             <nav key={title} aria-label={`Footer ${title.toLowerCase()}`}>
               <h2>{title}</h2>
-              <ul>{links.map(([label, href]) => <li key={href}><Link href={href}>{label}</Link></li>)}</ul>
+              <ul>{(title === "Access" && workspaceLabel ? [[workspaceLabel, "/workspace"]] : links)
+                .map(([label, href]) => <li key={href}><Link href={href}>{label}</Link></li>)}</ul>
             </nav>
           ))}
         </div>

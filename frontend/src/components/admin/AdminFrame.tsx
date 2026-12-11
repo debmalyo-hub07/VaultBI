@@ -16,7 +16,6 @@ import {
   Moon,
   ShieldCheck,
   Sun,
-  UserRound,
   Users,
   X,
 } from "lucide-react";
@@ -24,11 +23,13 @@ import { logoutAdminAccount } from "@/lib/api-client";
 import { useTheme } from "@/components/theme-provider";
 import { VaultBrand } from "@/components/VaultBrand";
 import { SessionActivity } from "@/components/auth/SessionActivity";
+import { ProfileLink } from "@/components/auth/ProfileLink";
 
 interface AdminFrameProps {
   adminUser: {
     user_id: string;
     username: string;
+    display_name?: string | null;
     email: string;
   };
   children: React.ReactNode;
@@ -191,6 +192,7 @@ export function AdminFrame({ adminUser, children }: AdminFrameProps) {
           </div>
 
           <div className="flex items-center gap-2">
+            <ProfileLink name={adminUser.display_name || adminUser.username} admin />
             <button
               type="button"
               onClick={toggleTheme}
@@ -199,15 +201,6 @@ export function AdminFrame({ adminUser, children }: AdminFrameProps) {
             >
               {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
             </button>
-
-            <span className="hidden sm:inline rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1 font-mono text-xs text-[var(--text-secondary)]">
-              {adminUser.username}
-            </span>
-            <Link href="/admin/profile" aria-label="Profile"
-              className="flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-2 text-xs">
-              <UserRound className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Profile</span>
-            </Link>
 
             <button
               type="button"

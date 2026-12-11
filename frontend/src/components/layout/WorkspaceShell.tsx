@@ -27,6 +27,7 @@ import type {
 import { useTheme } from "@/components/theme-provider";
 import { VaultBrand } from "@/components/VaultBrand";
 import { SessionActivity } from "@/components/auth/SessionActivity";
+import { ProfileLink } from "@/components/auth/ProfileLink";
 import { AssistantTurnCard } from "@/components/copilot/AssistantTurnCard";
 import { ExecutiveDashboard } from "@/components/copilot/ExecutiveDashboard";
 import { FinanceDashboard } from "@/components/copilot/FinanceDashboard";
@@ -39,6 +40,7 @@ import { CommandPalette } from "./CommandPalette";
 
 interface WorkspaceShellProps {
   username: string;
+  displayName?: string | null;
   role?: string;
   capabilities: SessionCapabilities;
   apiBase?: "/api/proxy" | "/api/admin";
@@ -49,6 +51,7 @@ type WorkspaceTab = "copilot" | "approvals";
 
 export function WorkspaceShell({
   username,
+  displayName,
   role,
   capabilities,
   apiBase = "/api/proxy",
@@ -541,10 +544,7 @@ export function WorkspaceShell({
         )}
 
         <div className="flex items-center gap-2">
-          <span className="hidden sm:inline-block text-xs font-medium text-[var(--text-secondary)] px-2">
-            {username}
-          </span>
-          <Link href="/profile" className="rounded-lg border border-[var(--border-subtle)] px-2 py-1.5 text-xs">Profile</Link>
+          <ProfileLink name={displayName || username} />
           <button
             type="button"
             onClick={toggleTheme}

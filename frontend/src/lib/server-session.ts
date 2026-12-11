@@ -8,6 +8,7 @@ import type { SessionCapabilities } from "./types";
 export interface ResolvedPortalUser {
   user_id: string;
   username: string;
+  display_name?: string | null;
   email: string;
   role: string;
 }

@@ -506,7 +506,7 @@ def logout_endpoint(
 
 @router.get("/auth/me")
 def me_endpoint(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
-    return _user_dict(user)
+    return {**_user_dict(user), "display_name": user.display_name}
 
 
 @router.get("/auth/admin/status")
@@ -596,7 +596,7 @@ def admin_logout_endpoint(
 
 @router.get("/auth/admin/me")
 def admin_me_endpoint(admin_user: AuthenticatedUser = Depends(get_current_admin)) -> dict[str, Any]:
-    return _user_dict(admin_user)
+    return {**_user_dict(admin_user), "display_name": admin_user.display_name}
 
 
 @router.post("/auth/activity")

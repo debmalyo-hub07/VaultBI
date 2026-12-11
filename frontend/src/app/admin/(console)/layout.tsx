@@ -5,6 +5,7 @@ import { AdminFrame } from "@/components/admin/AdminFrame";
 import { BackendReconnectCard } from "@/components/auth/BackendReconnectCard";
 import { redirectActivePortal, resolvePortalSession } from "@/lib/server-session";
 import { sessionNavigationParams, sessionPortal } from "@/lib/session-navigation";
+import "@/components/auth/account-link.css";
 
 export const dynamic = "force-dynamic";
 

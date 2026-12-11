@@ -1,19 +1,17 @@
 "use client";
 
 import Link from "next/link";
-import { ArrowLeft, BadgeCheck, CircleAlert, Mail, Moon, Phone, ShieldCheck, Sun, UserRound } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { ArrowLeft, BadgeCheck, CircleAlert, IdCard, Mail, Moon, PenLine, Phone, ShieldCheck, Sun, UserRound } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
+import { accountInitials, roleNames } from "@/lib/account-identity";
 import { ApiClientError, fetchAccountProfile, saveAccountProfile, type AccountProfile as Profile } from "@/lib/api-client";
 import { useTheme } from "@/components/theme-provider";
 import { VaultBrand } from "@/components/VaultBrand";
 import { SessionActivity } from "./SessionActivity";
 
-const roleNames = {
-  executive_viewer: "Executive Viewer", finance_analyst: "Finance Analyst",
-  compliance_officer: "Compliance Officer", admin: "Administrator",
-};
-
 export function AccountProfile({ admin = false }: { admin?: boolean }) {
+  const router = useRouter();
   const { theme, toggleTheme } = useTheme();
   const [profile, setProfile] = useState<Profile | null>(null);
   const [displayName, setDisplayName] = useState("");
@@ -35,8 +33,7 @@ export function AccountProfile({ admin = false }: { admin?: boolean }) {
   }, [admin, loadVersion]);
 
   const dirty = Boolean(profile && displayName.trim() !== (profile.display_name ?? ""));
-  const name = profile?.display_name || profile?.username;
-  const initials = name?.trim().split(/\s+/).slice(0, 2).map((part) => Array.from(part)[0]).join("").toLocaleUpperCase();
+  const name = profile?.display_name || profile?.username || "";
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -49,6 +46,7 @@ export function AccountProfile({ admin = false }: { admin?: boolean }) {
       setProfile(next);
       setDisplayName(next.display_name ?? "");
       setSaved(true);
+      router.refresh();
     } catch (failure) {
       setError(failure instanceof ApiClientError ? failure.message : "Could not save your profile.");
     } finally {
@@ -72,7 +70,6 @@ export function AccountProfile({ admin = false }: { admin?: boolean }) {
         {!admin && <Link href="/workspace" className="profile-back"><ArrowLeft size={16} aria-hidden /> Back to workspace</Link>}
         <header className="profile-title">
           <h1 id="account-profile-title">Profile</h1>
-          <p>Manage your display name and review your account details.</p>
         </header>
         {!profile ? (
           <div className="profile-card">
@@ -85,25 +82,25 @@ export function AccountProfile({ admin = false }: { admin?: boolean }) {
             ) : <p role="status" className="text-sm text-[var(--text-secondary)]">Loading your profile…</p>}
           </div>
         ) : (
-          <>
+          <div className="profile-panel">
             <div className="profile-identity">
-              <span className="profile-avatar" aria-hidden>{initials || <UserRound size={32} />}</span>
+              <span className="profile-avatar" aria-hidden>{accountInitials(name) || <UserRound size={28} />}</span>
               <div className="min-w-0">
                 <h2>{name}</h2>
-                <p><ShieldCheck size={16} aria-hidden /> {roleNames[profile.role]}</p>
+                <span className="profile-role"><ShieldCheck size={15} aria-hidden /> {roleNames[profile.role]}</span>
               </div>
             </div>
             <div className="profile-grid">
               <section className="profile-card" aria-labelledby="appearance-title">
-                <h2 id="appearance-title">Display name</h2>
-                <form onSubmit={save} className="space-y-3">
-                  <label className="sr-only" htmlFor="profile-display-name">Display name</label>
+                <h2 id="appearance-title"><PenLine size={17} aria-hidden /> Personal details</h2>
+                <form onSubmit={save} className="profile-form" aria-busy={saving}>
+                  <label htmlFor="profile-display-name">Display name</label>
                   <input id="profile-display-name" autoComplete="nickname" maxLength={80} value={displayName}
                     aria-describedby="profile-name-help" disabled={saving}
                     onChange={(event) => { setDisplayName(event.target.value); setSaved(false); setError(""); }}
                     className="profile-input" />
-                  <p id="profile-name-help">Leave it blank to show your username on your profile.</p>
-                  <div className="flex flex-wrap gap-2">
+                  <p id="profile-name-help">Leave it blank to show your username in your profile and navigation.</p>
+                  <div className="profile-actions">
                     <button type="submit" disabled={saving || !dirty} className="profile-action profile-primary">
                       {saving ? "Saving…" : "Save display name"}
                     </button>
@@ -117,7 +114,7 @@ export function AccountProfile({ admin = false }: { admin?: boolean }) {
                 </form>
               </section>
               <section className="profile-card" aria-labelledby="account-details-title">
-                <h2 id="account-details-title">Account details</h2>
+                <h2 id="account-details-title"><IdCard size={18} aria-hidden /> Account details</h2>
                 <dl className="profile-details">
                   <div>
                     <dt><UserRound size={16} aria-hidden /> Username</dt>
@@ -125,20 +122,22 @@ export function AccountProfile({ admin = false }: { admin?: boolean }) {
                   </div>
                   <div>
                     <dt><Mail size={16} aria-hidden /> Email</dt>
-                    <dd>{profile.email}</dd>
-                    <dd className={profile.is_verified ? "profile-success" : "profile-verification-warning"}>
-                      {profile.is_verified ? <BadgeCheck size={15} aria-hidden /> : <CircleAlert size={15} aria-hidden />}
-                      {profile.is_verified ? "Verified" : "Unverified"}
+                    <dd>
+                      <span>{profile.email}</span>
+                      <span className={`profile-verification ${profile.is_verified ? "profile-success" : "profile-verification-warning"}`}>
+                        {profile.is_verified ? <BadgeCheck size={15} aria-hidden /> : <CircleAlert size={15} aria-hidden />}
+                        {profile.is_verified ? "Verified" : "Unverified"}
+                      </span>
                     </dd>
                   </div>
                   <div>
                     <dt><Phone size={16} aria-hidden /> Phone</dt>
-                    <dd>Phone verification unavailable</dd>
+                    <dd className="profile-unavailable">Phone verification unavailable</dd>
                   </div>
                 </dl>
               </section>
             </div>
-          </>
+          </div>
         )}
       </div>
     </section>
