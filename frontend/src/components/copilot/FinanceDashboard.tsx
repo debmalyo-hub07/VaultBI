@@ -2,11 +2,10 @@
 
 import { useMemo, useState } from "react";
 import { ArrowRight, ArrowUpRight, CalendarDays, ChartNoAxesCombined, CircleDollarSign, Layers3, RefreshCw, Table2 } from "lucide-react";
-import type { SortingFn } from "@tanstack/react-table";
 import type { OverviewResponse } from "@/lib/types";
 import { DataResultsTable } from "./DataResultsTable";
 import { VegaChartCard } from "./VegaChartCard";
-import { settlementChart, settlementDays } from "./finance-settlements";
+import { settlementChart, settlementColumns, settlementDays, settlementSorting, settlementTableRows } from "./finance-settlements";
 
 interface FinanceDashboardProps {
   overview: OverviewResponse | null;
@@ -17,21 +16,7 @@ interface FinanceDashboardProps {
   onOpenCopilot: () => void;
 }
 
-const settlementColumns = ["settlement_date", "settled_transactions", "settled_gross_volume", "currency"];
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
-const compareSettlements: SortingFn<Record<string, unknown>> = (left, right, column) => {
-  const key = column === "settled_gross_volume" ? "minorUnits" : column;
-  const integer = (value: unknown) => /^-?\d+$/.test(String(value)) ? BigInt(String(value)) : null;
-  const a = integer(left.original[key]);
-  const b = integer(right.original[key]);
-  if (a === null) return b === null ? 0 : 1;
-  if (b === null) return -1;
-  return a < b ? -1 : a > b ? 1 : 0;
-};
-const settlementSorting = {
-  settled_gross_volume: compareSettlements,
-  settled_transactions: compareSettlements,
-};
 
 export function FinanceDashboard({
   overview, loading, lastLoaded, refreshFailed, onRefresh, onOpenCopilot,
@@ -45,13 +30,7 @@ export function FinanceDashboard({
     ? pickedCurrency : currencies.find(([code]) => code === "USD")?.[0] ?? currencies[0]?.[0] ?? "";
   const days = useMemo(() => settlementDays(overview?.rows ?? [], currency), [overview, currency]);
   const chart = useMemo(() => settlementChart(days, currency), [days, currency]);
-  const table = useMemo(() => days.map((row) => ({
-    settlement_date: row.date,
-    settled_transactions: row.settledCount,
-    settled_gross_volume: row.amount,
-    minorUnits: row.minorUnits,
-    currency,
-  })), [days, currency]);
+  const table = useMemo(() => settlementTableRows(days, currency), [days, currency]);
   const total = overview?.kpi_cards.find(({ label }) => label === "Gross Amount Usd")?.value;
   const transactions = overview?.kpi_cards.find(({ label }) => label === "Settled Txns")?.value;
   const rowCount = overview?.kpi_cards.find(({ label }) => label === "Rows Returned")?.value;

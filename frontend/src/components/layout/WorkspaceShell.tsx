@@ -28,6 +28,7 @@ import { useTheme } from "@/components/theme-provider";
 import { VaultBrand } from "@/components/VaultBrand";
 import { SessionActivity } from "@/components/auth/SessionActivity";
 import { AssistantTurnCard } from "@/components/copilot/AssistantTurnCard";
+import { ExecutiveDashboard } from "@/components/copilot/ExecutiveDashboard";
 import { FinanceDashboard } from "@/components/copilot/FinanceDashboard";
 import { OverviewDashboard } from "@/components/copilot/OverviewDashboard";
 import { PromptComposer } from "@/components/copilot/PromptComposer";
@@ -53,13 +54,15 @@ export function WorkspaceShell({
   apiBase = "/api/proxy",
   embedded = false,
 }: WorkspaceShellProps) {
-  const isFinance = role === "finance_analyst";
+  const isExecutive = role === "executive_viewer";
+  const hasOverview = role === "finance_analyst" || isExecutive;
+  const overviewRole = isExecutive ? "Executive" : "Finance";
   const [logoutError, setLogoutError] = useState(false);
   const { theme, toggleTheme } = useTheme();
 
   const isCompliance = role === "compliance_officer" && capabilities.canReviewApprovals;
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(isCompliance ? "approvals" : "copilot");
-  const [financeView, setFinanceView] = useState<"overview" | "analysis">("overview");
+  const [workspaceView, setWorkspaceView] = useState<"overview" | "analysis">("overview");
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
@@ -90,9 +93,9 @@ export function WorkspaceShell({
   const selectionRef = useRef(0);
   const generationRef = useRef(0);
   const bottomRef = useRef<HTMLDivElement | null>(null);
-  const financeOverviewInFlight = useRef(false);
-  const financeDialogRef = useRef<HTMLDialogElement>(null);
-  const financeMenuTriggerRef = useRef<HTMLButtonElement>(null);
+  const overviewInFlight = useRef(false);
+  const conversationDialogRef = useRef<HTMLDialogElement>(null);
+  const conversationMenuTriggerRef = useRef<HTMLButtonElement>(null);
 
   const tabs = useMemo(() => {
     const items: Array<{ key: WorkspaceTab; label: string; badge?: number }> = [
@@ -110,9 +113,9 @@ export function WorkspaceShell({
     return items;
   }, [capabilities.canReviewApprovals, isCompliance, pendingApprovalsCount]);
 
-  const loadFinanceOverview = useCallback(async () => {
-    if (financeOverviewInFlight.current) return;
-    financeOverviewInFlight.current = true;
+  const loadRoleOverview = useCallback(async () => {
+    if (overviewInFlight.current) return;
+    overviewInFlight.current = true;
     setOverviewLoading(true);
     try {
       setOverview(await fetchOverview(apiBase));
@@ -125,14 +128,14 @@ export function WorkspaceShell({
       }
       setOverviewRefreshFailed(true);
     } finally {
-      financeOverviewInFlight.current = false;
+      overviewInFlight.current = false;
       setOverviewLoading(false);
     }
   }, [apiBase]);
 
   const loadInitialData = useCallback(async () => {
-    if (isFinance) {
-      void loadFinanceOverview();
+    if (hasOverview) {
+      void loadRoleOverview();
       const selection = selectionRef.current;
       try {
         const list = await fetchThreads(apiBase);
@@ -151,7 +154,7 @@ export function WorkspaceShell({
     } finally {
       setOverviewLoading(false);
     }
-  }, [apiBase, isFinance, loadFinanceOverview]);
+  }, [apiBase, hasOverview, loadRoleOverview]);
 
   useEffect(() => {
     void loadInitialData();
@@ -181,15 +184,15 @@ export function WorkspaceShell({
   }, []);
 
   useEffect(() => {
-    if (isFinance && (financeView !== "analysis" || turns.length === 0)) return;
+    if (hasOverview && (workspaceView !== "analysis" || turns.length === 0)) return;
     const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     bottomRef.current?.scrollIntoView({ behavior: reduceMotion ? "instant" : "smooth" });
-  }, [turns, isFinance, financeView]);
+  }, [turns, hasOverview, workspaceView]);
 
   useEffect(() => {
-    const dialog = financeDialogRef.current;
-    if (!isFinance || !mobileSidebarOpen || !dialog) return;
-    const trigger = financeMenuTriggerRef.current;
+    const dialog = conversationDialogRef.current;
+    if (!hasOverview || !mobileSidebarOpen || !dialog) return;
+    const trigger = conversationMenuTriggerRef.current;
     const desktop = window.matchMedia("(min-width: 48rem)");
     const closeOnDesktop = () => { if (desktop.matches) setMobileSidebarOpen(false); };
     dialog.showModal();
@@ -199,16 +202,16 @@ export function WorkspaceShell({
       dialog.close();
       if (!desktop.matches) trigger?.focus();
     };
-  }, [isFinance, mobileSidebarOpen]);
+  }, [hasOverview, mobileSidebarOpen]);
 
-  const openFinanceCopilot = () => {
-    setFinanceView("analysis");
+  const openCopilot = () => {
+    setWorkspaceView("analysis");
     if (window.matchMedia("(pointer: fine)").matches) setComposerFocus((version) => version + 1);
   };
 
   const useStarterPrompt = (prompt: string) => {
     setActiveTab("copilot");
-    if (isFinance) setFinanceView("analysis");
+    if (hasOverview) setWorkspaceView("analysis");
     if (draft.trim() && draft.trim() !== prompt) {
       setSuggestedPrompt(prompt);
       return;
@@ -228,7 +231,7 @@ export function WorkspaceShell({
     setMobileSidebarOpen(false);
     setActiveThreadId(threadId);
     setActiveTab("copilot");
-    if (isFinance) setFinanceView("analysis");
+    if (hasOverview) setWorkspaceView("analysis");
     try {
       const detail = await fetchThreadDetail(threadId, apiBase);
       if (selection !== selectionRef.current) return;
@@ -274,7 +277,7 @@ export function WorkspaceShell({
     setTurns([]);
     setMobileSidebarOpen(false);
     setActiveTab("copilot");
-    if (isFinance) openFinanceCopilot();
+    if (hasOverview) openCopilot();
   };
 
   const handleStopStream = () => {
@@ -308,7 +311,7 @@ export function WorkspaceShell({
       return false;
     }
     setActiveTab("copilot");
-    if (isFinance) setFinanceView("analysis");
+    if (hasOverview) setWorkspaceView("analysis");
     setContextNotice(null);
     const selection = selectionRef.current;
 
@@ -467,22 +470,22 @@ export function WorkspaceShell({
 
   return (
     <div
-      className={`${isFinance ? "finance-shell " : ""}flex ${embedded ? "h-full" : "h-dvh"} flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)] overflow-hidden`}
+      className={`${hasOverview ? "finance-shell " : ""}flex ${embedded ? "h-full" : "h-dvh"} flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)] overflow-hidden`}
     >
       {!embedded && <SessionActivity expectedRole={role} />}
       {logoutError && <p role="alert" className="px-5 py-2 text-xs text-[var(--accent-danger)]">Sign-out failed. Try again.</p>}
       {/* Unified Header (hidden when embedded inside Admin Command Console) */}
       {!embedded && (
-        <header className={`${isFinance ? "finance-topbar " : ""}flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 sm:flex-nowrap sm:px-6`}>
+        <header className={`${hasOverview ? "finance-topbar " : ""}flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 sm:flex-nowrap sm:px-6`}>
           <div className="flex min-w-0 flex-wrap items-center gap-2 sm:flex-nowrap sm:gap-3">
             {activeTab === "copilot" && (
               <button
-                ref={isFinance ? financeMenuTriggerRef : undefined}
+                ref={hasOverview ? conversationMenuTriggerRef : undefined}
                 type="button"
                 onClick={() => setMobileSidebarOpen(true)}
                 aria-label="Open conversations"
-                aria-haspopup={isFinance ? "dialog" : undefined}
-                aria-expanded={isFinance ? mobileSidebarOpen : undefined}
+                aria-haspopup={hasOverview ? "dialog" : undefined}
+                aria-expanded={hasOverview ? mobileSidebarOpen : undefined}
                 className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-card)] md:hidden cursor-pointer"
               >
                 <Menu className="h-5 w-5" />
@@ -492,7 +495,7 @@ export function WorkspaceShell({
               <VaultBrand size={30} />
             </Link>
 
-          {isFinance ? <span className="finance-role-label">Finance</span> : (
+          {hasOverview ? <span className="finance-role-label">{overviewRole}</span> : (
           <nav aria-label="Workspace" className="flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1 text-xs sm:ml-3">
             {tabs.map((tab) => {
               const active = activeTab === tab.key;
@@ -526,12 +529,12 @@ export function WorkspaceShell({
           )}
         </div>
 
-        {isFinance && (
-          <nav aria-label="Finance workspace" className="finance-workspace-nav">
-            <button type="button" aria-pressed={financeView === "overview"} onClick={() => setFinanceView("overview")}>
+        {hasOverview && (
+          <nav aria-label={`${overviewRole} workspace`} className="finance-workspace-nav">
+            <button type="button" aria-pressed={workspaceView === "overview"} onClick={() => setWorkspaceView("overview")}>
               <ChartNoAxesCombined size={16} aria-hidden /> Overview
             </button>
-            <button type="button" aria-pressed={financeView === "analysis"} onClick={() => setFinanceView("analysis")}>
+            <button type="button" aria-pressed={workspaceView === "analysis"} onClick={() => setWorkspaceView("analysis")}>
               <MessageSquare size={15} aria-hidden /> Copilot
             </button>
           </nav>
@@ -569,14 +572,14 @@ export function WorkspaceShell({
           {activeTab === "copilot" && (
             <motion.div
               key="copilot"
-              initial={isFinance ? false : { opacity: 0, y: 6 }}
+              initial={hasOverview ? false : { opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6 }}
               transition={{ duration: 0.2 }}
               className="flex h-full"
             >
               {/* Desktop Thread Rail */}
-              <div className={`hidden ${isFinance ? "finance-thread-rail" : "w-64"} shrink-0 md:block`}>
+              <div className={`hidden ${hasOverview ? "finance-thread-rail" : "w-64"} shrink-0 ${isExecutive && workspaceView === "overview" ? "" : "md:block"}`}>
                 <ThreadSidebar
                   threads={threads}
                   activeThreadId={activeThreadId}
@@ -586,9 +589,9 @@ export function WorkspaceShell({
               </div>
 
               {/* Mobile Thread Drawer */}
-              {isFinance ? (
+              {hasOverview ? (
                 <dialog
-                  ref={financeDialogRef}
+                  ref={conversationDialogRef}
                   className="finance-conversation-dialog"
                   aria-labelledby="finance-conversations-title"
                   onCancel={(event) => { event.preventDefault(); setMobileSidebarOpen(false); }}
@@ -646,32 +649,32 @@ export function WorkspaceShell({
               </AnimatePresence>
               )}
 
-              {isFinance && (
-                <main hidden={financeView !== "overview"} className="finance-workspace finance-dashboard-scroll">
-                  <FinanceDashboard
-                    overview={overview}
-                    loading={overviewLoading}
-                    lastLoaded={overviewLoadedAt}
-                    refreshFailed={overviewRefreshFailed}
-                    onRefresh={() => void loadFinanceOverview()}
-                    onOpenCopilot={openFinanceCopilot}
-                  />
+              {hasOverview && (
+                <main hidden={workspaceView !== "overview"} className="finance-workspace finance-dashboard-scroll">
+                  {isExecutive ? (
+                    <ExecutiveDashboard overview={overview} loading={overviewLoading} refreshFailed={overviewRefreshFailed}
+                      onRefresh={() => void loadRoleOverview()} onOpenCopilot={openCopilot} />
+                  ) : (
+                    <FinanceDashboard overview={overview} loading={overviewLoading} lastLoaded={overviewLoadedAt}
+                      refreshFailed={overviewRefreshFailed} onRefresh={() => void loadRoleOverview()} onOpenCopilot={openCopilot} />
+                  )}
                 </main>
               )}
               <div
-                role={isFinance ? "main" : undefined}
-                className={`${isFinance && financeView === "overview" ? "hidden" : "flex"} min-w-0 flex-1 flex-col overflow-hidden`}
+                role={hasOverview ? "main" : undefined}
+                hidden={hasOverview && workspaceView === "overview"}
+                className={`${hasOverview && workspaceView === "overview" ? "hidden" : "flex"} min-w-0 flex-1 flex-col overflow-hidden`}
               >
-                <div className={`${isFinance ? "finance-workspace" : "aurora-surface"} flex-1 overflow-y-auto px-3 py-5 sm:px-6 sm:py-7`}>
+                <div className={`${hasOverview ? "finance-workspace" : "aurora-surface"} flex-1 overflow-y-auto px-3 py-5 sm:px-6 sm:py-7`}>
                   <div className="mx-auto max-w-4xl space-y-5">
-                    {isFinance && (
+                    {hasOverview && (
                       <header className="finance-analysis-heading">
-                        <h1>Finance Copilot</h1>
-                        {turns.length === 0 && !threadLoading && <p>Ask about settled payments, authorizations, or a ledger entry.</p>}
+                        <h1>{overviewRole} Copilot</h1>
+                        {turns.length === 0 && !threadLoading && <p>{isExecutive ? "Ask about trends across eligible merchant cohorts." : "Ask about settled payments, authorizations, or a ledger entry."}</p>}
                       </header>
                     )}
                     {turns.length === 0 ? (
-                      isFinance ? (
+                      hasOverview ? (
                         !threadLoading && Boolean(overview?.starter_prompts.length) && (
                           <section className="finance-card finance-analysis-starters" aria-label="Suggested questions">
                             <h2>Suggested questions</h2>

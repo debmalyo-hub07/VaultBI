@@ -1,9 +1,37 @@
+import type { SortingFn } from "@tanstack/react-table";
+
 interface SettlementDay {
   date: string;
   amount: string;
   minorUnits: string;
   chartValue: number;
   settledCount: string;
+}
+
+const compareSettlements: SortingFn<Record<string, unknown>> = (left, right, column) => {
+  const key = column === "settled_gross_volume" ? "minorUnits" : column;
+  const integer = (value: unknown) => /^-?\d+$/.test(String(value)) ? BigInt(String(value)) : null;
+  const a = integer(left.original[key]);
+  const b = integer(right.original[key]);
+  if (a === null) return b === null ? 0 : 1;
+  if (b === null) return -1;
+  return a < b ? -1 : a > b ? 1 : 0;
+};
+
+export const settlementColumns = ["settlement_date", "settled_transactions", "settled_gross_volume", "currency"];
+export const settlementSorting = {
+  settled_gross_volume: compareSettlements,
+  settled_transactions: compareSettlements,
+};
+
+export function settlementTableRows(days: SettlementDay[], currency: string) {
+  return days.map((row) => ({
+    settlement_date: row.date,
+    settled_transactions: row.settledCount,
+    settled_gross_volume: row.amount,
+    minorUnits: row.minorUnits,
+    currency,
+  }));
 }
 
 export function settlementDays(rows: Array<Record<string, unknown>>, currency: string): SettlementDay[] {
@@ -45,7 +73,7 @@ export function settlementChart(days: SettlementDay[], currency: string) {
     autosize: { type: "fit", contains: "padding" },
     width: "container",
     height: 252,
-    data: { values: days },
+    data: { values: days.map((day) => ({ ...day, reportingDate: day.date })) },
     mark: days.length > 1
       ? { type: "area", line: { opacity: 1 }, point: { filled: true, size: 22, opacity: 1 }, opacity: .18 }
       : { type: "point", filled: true, size: 65 },
@@ -56,7 +84,7 @@ export function settlementChart(days: SettlementDay[], currency: string) {
       },
       y: { field: "chartValue", type: "quantitative", title: null, axis: { format: "~s", tickCount: 5 } },
       tooltip: [
-        { field: "date", type: "nominal", title: "Settlement date" },
+        { field: "reportingDate", type: "nominal", title: "Settlement date" },
         { field: "amount", type: "nominal", title: `Settled gross volume (${currency})` },
         { field: "settledCount", type: "nominal", title: "Settled transactions" },
       ],
