@@ -77,7 +77,16 @@ Check the database-backed API with `curl -fsS http://127.0.0.1:8000/healthz`, th
 
 ## Verify the admin access migration
 
-First apply migrations and run the database suite in a dedicated synthetic test cluster or branch. The suite intentionally requires an isolated database named `vaultbi_test` or `vaultbi_test_<suffix>`. Provide its direct and restricted runtime URLs as `VAULTBI_TEST_DATABASE_URL` and `VAULTBI_TEST_RUNTIME_URL`. When the local-only tests have been copied privately into Codespaces, run:
+Run the database suite on an isolated synthetic database before updating the pilot. The rollout runner uses a disposable PostgreSQL 18 container, applies migrations, and runs with simulated Groq and email delivery. With Docker and the project dependencies installed, run:
+
+```bash
+python -m pip install -e '.[dev]'
+bash tests/run-codespaces-rollout.sh mock
+```
+
+The **Synthetic checks** GitHub Actions workflow runs the same backend suite and the frontend tests and build. It uses manual dispatch and requires no repository secrets. The workflow must be on the default branch before an operator can select a branch and dispatch it from the Actions tab.
+
+To run selected tests against an existing synthetic test database, use a database named `vaultbi_test` or `vaultbi_test_<suffix>`. Set `VAULTBI_TEST_DATABASE_URL` and `VAULTBI_TEST_RUNTIME_URL` for its direct and restricted runtime connections, then run:
 
 ```bash
 source .venv/bin/activate
