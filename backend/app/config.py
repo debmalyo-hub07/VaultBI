@@ -13,6 +13,7 @@ load_project_environment()
 
 _DEV_JWT_PLACEHOLDER = "dev-only-change-this-jwt-secret-32chars-min"
 _DEV_OTP_PLACEHOLDER = "dev-only-change-this-otp-secret-32chars-min"
+CONSOLE_OTP_ENVIRONMENTS = frozenset({"development", "test"})
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,12 @@ class Settings:
     cors_origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
     groq_sql_alternate_model: str = ""
     app_public_origin: str = "http://localhost:3000"
+    google_sign_in_client_id: str = ""
+    google_sign_in_client_secret: str = ""
+
+    @property
+    def google_sign_in_enabled(self) -> bool:
+        return bool(self.google_sign_in_client_id and self.google_sign_in_client_secret)
 
     def __post_init__(self) -> None:
         if self.llm_mode not in ("off", "synthetic_pilot"):
@@ -79,8 +86,8 @@ def get_settings() -> Settings:
             raise RuntimeError("Production requires a strong 32+ char JWT_SECRET_KEY.")
         if otp_secret == _DEV_OTP_PLACEHOLDER or len(otp_secret) < 32:
             raise RuntimeError("Production requires a strong 32+ char OTP_HMAC_SECRET.")
-        if provider == "console":
-            raise RuntimeError("EMAIL_OTP_PROVIDER=console is forbidden in production.")
+    if provider == "console" and app_env not in CONSOLE_OTP_ENVIRONMENTS:
+        raise RuntimeError("EMAIL_OTP_PROVIDER=console is allowed only in development and test.")
 
     cookie_secure_raw = os.getenv("COOKIE_SECURE", "").strip().lower()
     cookie_secure = (
@@ -126,4 +133,6 @@ def get_settings() -> Settings:
             if origin.strip()
         ),
         app_public_origin=os.getenv("APP_PUBLIC_ORIGIN", "http://localhost:3000").strip().rstrip("/"),
+        google_sign_in_client_id=os.getenv("GOOGLE_SIGN_IN_CLIENT_ID", "").strip(),
+        google_sign_in_client_secret=os.getenv("GOOGLE_SIGN_IN_CLIENT_SECRET", "").strip(),
     )

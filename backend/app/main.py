@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from app.api.admin_studio_routes import router as admin_studio_router
 from app.api.auth_routes import router as auth_router
 from app.api.chat_routes import router as chat_router
+from app.api.google_auth_routes import router as google_auth_router
 from app.auth.service import AuthServiceError
 from app.config import get_settings
 from app.db.connection import ActorPermissionChanged, connect_runtime
@@ -32,6 +33,7 @@ def create_app() -> FastAPI:
         expose_headers=["X-Export-SHA256", "Content-Disposition", "x-vercel-ai-ui-message-stream"],
     )
     app.include_router(auth_router)
+    app.include_router(google_auth_router)
     app.include_router(chat_router)
     app.include_router(admin_studio_router)
 

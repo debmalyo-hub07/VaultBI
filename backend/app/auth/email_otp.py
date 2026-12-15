@@ -14,7 +14,7 @@ from typing import Protocol
 
 import httpx
 
-from app.config import Settings
+from app.config import CONSOLE_OTP_ENVIRONMENTS, Settings
 
 logger = logging.getLogger("fintech_bi.email_otp")
 
@@ -69,7 +69,7 @@ def _build_otp_message_text(
 
 
 class ConsoleEmailOtpSender:
-    """Development-only OTP logger (blocked automatically in production)."""
+    """OTP logger for development and test environments."""
 
     def send_otp(
         self,
@@ -229,8 +229,8 @@ class BrevoRestOtpSender:
 def get_email_otp_sender(settings: Settings) -> EmailOtpSender:
     """Instantiate the configured EmailOtpSender from settings."""
     if settings.email_otp_provider == "console":
-        if settings.app_env == "production":
-            raise EmailDeliveryError("ConsoleEmailOtpSender is disabled in production.")
+        if settings.app_env not in CONSOLE_OTP_ENVIRONMENTS:
+            raise EmailDeliveryError("Console OTP delivery is allowed only in development and test.")
         return ConsoleEmailOtpSender()
     if settings.email_otp_provider == "gmail_api":
         return GmailRestOtpSender(
@@ -244,4 +244,4 @@ def get_email_otp_sender(settings: Settings) -> EmailOtpSender:
             api_key=settings.brevo_api_key,
             sender_email=settings.brevo_sender_email,
         )
-    raise ValueError(f"Unsupported EMAIL_OTP_PROVIDER: {settings.email_otp_provider!r}")
+    raise EmailDeliveryError("The configured email OTP provider is unsupported.")

@@ -16,6 +16,7 @@ import {
   Users,
 } from "lucide-react";
 import { ApiClientError, fetchAdminTelemetry } from "@/lib/api-client";
+import { otpDeliveryStatus } from "@/lib/otp-delivery";
 import type { AdminTelemetryPayload } from "@/lib/types";
 import { KpiBentoGrid } from "@/components/copilot/KpiBentoGrid";
 import { VegaChartCard } from "@/components/copilot/VegaChartCard";
@@ -32,6 +33,7 @@ export function AdminOverviewConsole() {
   const [error, setError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const activeRequest = useRef<AbortController | null>(null);
+  const emailDelivery = telemetry && otpDeliveryStatus(telemetry.email_otp_status);
 
   const loadTelemetry = useCallback(async (background = false) => {
     if (activeRequest.current || document.hidden) return;
@@ -231,11 +233,8 @@ export function AdminOverviewConsole() {
                 <span className="font-mono text-xs text-[var(--accent-warn)]">pending HITL</span>
               </div>
               <div className="mt-1 text-[11px] text-[var(--text-muted)]">
-                OTP:{" "}
-                <span className="font-mono text-[var(--text-primary)]">
-                  {telemetry.email_otp_status.provider}
-                </span>{" "}
-                ({telemetry.email_otp_status.configured ? "Ready" : "Keys needed"})
+                {emailDelivery?.label}
+                {!telemetry.email_otp_status.configured && " · Setup required"}
               </div>
             </div>
           </div>
@@ -379,13 +378,7 @@ export function AdminOverviewConsole() {
                   </Link>
                 </div>
                 <p className="text-xs text-[var(--text-secondary)]">
-                  Active provider:{" "}
-                  <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[var(--accent-primary)]">
-                    {telemetry.email_otp_status.provider}
-                  </code>
-                  {telemetry.email_otp_status.sender_email
-                    ? ` · Sender: ${telemetry.email_otp_status.sender_email}`
-                    : " · Set EMAIL_OTP_PROVIDER=brevo in .env for real inbox delivery."}
+                  {emailDelivery?.detail}
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">

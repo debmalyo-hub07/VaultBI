@@ -30,7 +30,7 @@ export function BentoCapabilities() {
           <Link href="/features#workspaces" className="site-feature site-feature-roles site-reveal">
             <div className="site-feature-top"><Layers3 aria-hidden /><ArrowUpRight size={20} aria-hidden /></div>
             <h3>Role-based workspaces</h3>
-            <p>Give finance, compliance, executives, and admins the views and controls their work requires.</p>
+            <p>Give finance, compliance, and executive teams the views and controls their work requires.</p>
             <span className="site-role-lines" aria-hidden><Database size={16} /><i /><i /><i /></span>
           </Link>
         </div>

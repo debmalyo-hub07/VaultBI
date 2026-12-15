@@ -13,7 +13,6 @@ const ROLES = [
   ["Finance analyst", "Explore settlements and ledger activity, reconcile figures, and export permitted result snapshots."],
   ["Compliance officer", "Inspect permitted dispute and risk views and decide which pending analyses can run."],
   ["Executive viewer", "See eligible aggregated KPI cohorts. Row-level CSV exports are unavailable in this workspace."],
-  ["Administrator", "Manage roles, inspect audit activity, and check model availability and planning examples in Model Studio."],
 ];
 
 export default function FeaturesPage() {

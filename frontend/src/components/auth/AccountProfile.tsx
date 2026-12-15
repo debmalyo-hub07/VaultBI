@@ -9,6 +9,7 @@ import { ApiClientError, fetchAccountProfile, saveAccountProfile, type AccountPr
 import { useTheme } from "@/components/theme-provider";
 import { VaultBrand } from "@/components/VaultBrand";
 import { SessionActivity } from "./SessionActivity";
+import { GoogleAccountControls } from "./GoogleAccountControls";
 
 export function AccountProfile({ admin = false }: { admin?: boolean }) {
   const router = useRouter();
@@ -137,6 +138,7 @@ export function AccountProfile({ admin = false }: { admin?: boolean }) {
                 </dl>
               </section>
             </div>
+            {!admin && <GoogleAccountControls />}
           </div>
         )}
       </div>

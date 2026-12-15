@@ -67,7 +67,6 @@ export function LandingNavbar({ workspaceLabel }: { workspaceLabel?: string }) {
               <>
                 <Link href="/demo" onClick={closeMenu}>Finance demo</Link>
                 <Link href="/login" onClick={closeMenu}>Sign in</Link>
-                <Link href="/admin/login" onClick={closeMenu}>Admin portal</Link>
                 <Link href="/signup" onClick={closeMenu} className="site-button site-primary">Get started</Link>
               </>
             )}
@@ -90,7 +89,6 @@ export function LandingNavbar({ workspaceLabel }: { workspaceLabel?: string }) {
             </Link>
           ) : (
             <>
-              <Link href="/admin/login" className="site-sign-in">Admin portal</Link>
               <Link href="/login" className="site-sign-in">Sign in</Link>
               <Link href="/demo" className="site-button site-primary site-desktop-cta">Finance demo</Link>
             </>

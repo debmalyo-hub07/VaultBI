@@ -256,6 +256,35 @@ export function saveAccountProfile(admin: boolean, displayName: string) {
   });
 }
 
+export type GoogleIntent = "login" | "signup" | "link" | "password";
+
+export function fetchGoogleSignInStatus() {
+  return jsonFetch<{ enabled: boolean }>("/api/proxy/auth/google/status", { cache: "no-store" });
+}
+
+export function fetchGoogleAccount() {
+  return jsonFetch<{ enabled: boolean; linked: boolean; has_password: boolean; password_ready: boolean }>(
+    "/api/proxy/auth/google/account", { cache: "no-store" },
+  );
+}
+
+export async function startGoogleSignIn(intent: GoogleIntent, currentPassword?: string) {
+  const { url } = await jsonFetch<{ url: string }>("/api/proxy/auth/google/start", {
+    method: "POST", body: JSON.stringify({ intent, current_password: currentPassword }),
+  });
+  const consent = new URL(url);
+  if (consent.origin !== "https://accounts.google.com" || consent.pathname !== "/o/oauth2/v2/auth") {
+    throw new Error("Invalid Google authorization URL.");
+  }
+  window.location.assign(consent.href);
+}
+
+export function setGoogleAccountPassword(password: string) {
+  return jsonFetch<{ status: "password_set" }>("/api/proxy/auth/google/password", {
+    method: "POST", body: JSON.stringify({ password }),
+  });
+}
+
 export interface AdminInvitation {
   id: string;
   email: string;

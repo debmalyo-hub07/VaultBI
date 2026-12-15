@@ -2,10 +2,11 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { ReadableStream } from "node:stream/web";
 import { AdminOverviewConsole } from "@/components/admin/AdminOverviewConsole";
 import { AdminUsersConsole } from "@/components/admin/AdminUsersConsole";
+import { GovernanceAuditPanel } from "@/components/admin/GovernanceAuditPanel";
 import { PasswordField } from "@/components/auth/PasswordField";
 import { ProvenanceDrawer } from "@/components/copilot/ProvenanceDrawer";
 import { WorkspaceShell } from "@/components/layout/WorkspaceShell";
-import { decideApproval, fetchAdminTelemetry, fetchApprovals, fetchChatModels, fetchOverview, fetchThreadDetail, fetchThreads, requestAdminRoleApproval, resetContext, streamBiChat, updateAdminUserRole } from "@/lib/api-client";
+import { decideApproval, fetchAdminTelemetry, fetchApprovals, fetchChatModels, fetchOverview, fetchThreadDetail, fetchThreads, requestAdminRoleApproval, resetContext, sendAdminTestOtp, streamBiChat, updateAdminUserRole } from "@/lib/api-client";
 import { filterCookiesForPortal } from "@/lib/bff-proxy";
 import { parseSseStream, type ParsedSseEvent } from "@/lib/sse-parser";
 
@@ -37,6 +38,7 @@ jest.mock("@/lib/api-client", () => {
     fetchThreads: jest.fn().mockResolvedValue([]),
     fetchApprovals: jest.fn().mockResolvedValue([]),
     decideApproval: jest.fn(),
+    sendAdminTestOtp: jest.fn(),
     fetchChatModels: jest.fn().mockResolvedValue([]),
     streamBiChat: jest.fn(),
     fetchThreadDetail: jest.fn(),
@@ -141,7 +143,7 @@ describe("SSE Parser, Portal Isolation & Least-Disclosure UI", () => {
     fireEvent.change(tier, { target: { value: "smb" } });
     const chartData = JSON.parse(screen.getByTestId("chart-values").textContent ?? "[]");
     const report = screen.getByRole("region", { name: "Daily settled volume" });
-    fireEvent.click(within(report).getByRole("button", { name: "Table", exact: true }));
+    fireEvent.click(within(report).getByRole("button", { name: "Table" }));
     const exactRows = [...within(report).getByRole("table").querySelectorAll("tbody tr")]
       .map((row) => [...row.querySelectorAll("td")].map((cell) => cell.textContent));
     expect(exactRows).toEqual([["2026-12-10", "4", "750.00", "USD"], ["2026-12-08", "2", "3.00", "USD"]]);
@@ -152,14 +154,14 @@ describe("SSE Parser, Portal Isolation & Least-Disclosure UI", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "Preview currency" }), { target: { value: "JPY" } });
     expect(tier).toHaveValue("growth");
     expect(within(report).getByRole("cell", { name: "123" })).toBeInTheDocument();
-    fireEvent.click(within(report).getByRole("button", { name: "Chart", exact: true }));
+    fireEvent.click(within(report).getByRole("button", { name: "Chart" }));
     expect(JSON.parse(screen.getByTestId("chart-values").textContent ?? "[]"))
       .toMatchObject([{ date: "2026-12-07", chartValue: 123 }]);
 
     fireEvent.click(screen.getByRole("button", { name: "Ask Copilot" }));
     expect(screen.getByRole("heading", { name: "Executive Copilot" })).toBeVisible();
     expect(screen.getByRole("textbox", { name: "Ask a question" })).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Overview", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Overview" }));
     expect(screen.getByRole("combobox", { name: "Preview currency" })).toHaveValue("JPY");
   });
 
@@ -343,6 +345,39 @@ describe("SSE Parser, Portal Isolation & Least-Disclosure UI", () => {
     rejectRefresh(new Error("Telemetry unavailable"));
     expect(await screen.findByText(/Showing last successful data/i)).toBeInTheDocument();
     expect(refresh).not.toBeDisabled();
+  });
+
+  it.each([
+    ["console", "", /written to the development server logs/i],
+    ["gmail_api", "sender@example.test", /provider accepted.*check the inbox/i],
+  ])("reports what the %s verification email test actually did", async (provider, sender, result) => {
+    const telemetry = await fetchAdminTelemetry();
+    jest.mocked(fetchAdminTelemetry).mockResolvedValueOnce({
+      ...telemetry,
+      email_otp_status: { ...telemetry.email_otp_status, provider, sender_email: sender },
+    });
+    jest.mocked(sendAdminTestOtp).mockResolvedValueOnce({
+      status: "sent", provider, recipient: "admin@example.test", receipt: "test-receipt",
+    });
+    render(<GovernanceAuditPanel defaultEmail="admin@example.test" />);
+    expect(screen.getByRole("textbox", { name: "Test recipient" })).toHaveValue("admin@example.test");
+    const send = screen.getByRole("button", { name: "Send test code" });
+    await waitFor(() => expect(send).toBeEnabled());
+    fireEvent.click(send);
+    expect((await screen.findByText(result)).closest('[role="status"]')).toBeVisible();
+    expect(sendAdminTestOtp).toHaveBeenCalledWith("admin@example.test");
+  });
+
+  it("shows what is missing for Gmail and disables the test send", async () => {
+    const telemetry = await fetchAdminTelemetry();
+    jest.mocked(fetchAdminTelemetry).mockResolvedValueOnce({
+      ...telemetry,
+      email_otp_status: { ...telemetry.email_otp_status, provider: "gmail_api", configured: false, sender_email: "" },
+    });
+    render(<GovernanceAuditPanel defaultEmail="admin@example.test" />);
+    expect(await screen.findByText(/set the Gmail sender address/i)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Send test code" })).toBeDisabled();
+    expect(sendAdminTestOtp).not.toHaveBeenCalled();
   });
 
   it("requires explicit confirmation before changing a peer role", async () => {

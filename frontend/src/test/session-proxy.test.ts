@@ -9,6 +9,34 @@ jest.mock("@/lib/server-session", () => ({ resolvePortalSession: jest.fn() }));
 
 afterEach(() => jest.restoreAllMocks());
 
+it("forwards the Google callback without putting the code in the backend URL", async () => {
+  const upstream = jest.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(null, {
+    status: 303, headers: { location: "/workspace", "set-cookie": "access_token=synthetic; Path=/; HttpOnly" },
+  }));
+  const request = new NextRequest("https://app.example.test/api/proxy/auth/google/callback?code=synthetic&state=test", {
+    headers: { cookie: "vaultbi_google_oauth=signed.state; third_party=ignore" },
+  });
+  const result = await forwardBackendRequest(request, ["auth", "google", "callback"], "user");
+  expect(upstream.mock.calls[0][0]).toMatch(/\/auth\/google\/callback$/);
+  const init = upstream.mock.calls[0][1];
+  expect(init).toMatchObject({ method: "POST", redirect: "manual" });
+  expect(JSON.parse(String(init?.body))).toEqual({ code: "synthetic", state: "test", error: "" });
+  expect(new Headers(init?.headers).get("cookie")).toBe("vaultbi_google_oauth=signed.state");
+  expect(result.status).toBe(303);
+  expect(result.headers.get("location")).toBe("/workspace");
+  expect(result.headers.get("referrer-policy")).toBe("no-referrer");
+  expect(result.headers.getSetCookie()).toEqual(["access_token=synthetic; Path=/; HttpOnly"]);
+});
+
+it("rejects callback redirects outside the VaultBI workspace", async () => {
+  jest.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(null, {
+    status: 303, headers: { location: "https://example.test/workspace" },
+  }));
+  const result = await forwardBackendRequest(new NextRequest("https://app.example.test/api/proxy/auth/google/callback"),
+    ["auth", "google", "callback"], "user");
+  expect(result.status).toBe(403);
+});
+
 it("renews the admin portal and passes legacy cookies for the server to retire", async () => {
   const renewed = new Headers({ "Content-Type": "application/json" });
   renewed.append("Set-Cookie", "admin_access_token=new-admin; Path=/; HttpOnly");

@@ -3,6 +3,7 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
+  logging: { incomingRequests: { ignore: [/^\/api\/proxy\/auth\/google\/callback(?:\?|$)/] } },
   webpack: (config) => {
     config.resolve.alias.canvas = false;
     return config;

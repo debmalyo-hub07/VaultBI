@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import json
 import uuid
+from dataclasses import replace
 
 import httpx
 import jwt
 import pytest
+from fastapi import HTTPException
 
 from app.auth.email_otp import BrevoRestOtpSender, ConsoleEmailOtpSender, EmailDeliveryError, GmailRestOtpSender, get_email_otp_sender
 from app.auth.rbac import ROLE_CAPABILITIES, get_role_capability
@@ -20,7 +22,7 @@ from app.auth.security import (
     hmac_sha256_hex,
     verify_password,
 )
-from app.auth.service import AuthServiceError, email_for_verification, verification_reference
+from app.auth.service import AuthServiceError, AuthenticatedUser, _otp_provider_health, email_for_verification, verification_reference
 from app.config import Settings, get_settings
 
 
@@ -132,6 +134,42 @@ def test_production_guard_blocks_placeholder_secrets_and_console_otp(monkeypatch
     monkeypatch.setenv("EMAIL_OTP_PROVIDER", "console")
     with pytest.raises(RuntimeError):
         get_settings()
+
+
+@pytest.mark.parametrize("app_env", ["staging", "preview"])
+def test_console_otp_is_blocked_in_hosted_environments(monkeypatch: pytest.MonkeyPatch, app_env: str) -> None:
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("EMAIL_OTP_PROVIDER", "console")
+    settings = get_settings()
+    assert isinstance(get_email_otp_sender(settings), ConsoleEmailOtpSender)
+
+    monkeypatch.setenv("APP_ENV", app_env)
+    with pytest.raises(RuntimeError, match="only in development and test"):
+        get_settings()
+    hosted_settings = replace(settings, app_env=app_env)
+    with pytest.raises(EmailDeliveryError, match="only in development and test"):
+        get_email_otp_sender(hosted_settings)
+    assert not _otp_provider_health(hosted_settings)["configured"]
+
+
+def test_gmail_diagnostics_report_a_sanitized_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.api.admin_studio_routes import admin_test_otp_delivery
+
+    def timeout(*args, **kwargs):
+        raise httpx.ReadTimeout("internal transport details")
+
+    monkeypatch.setattr(httpx.Client, "post", timeout)
+    monkeypatch.setenv("APP_ENV", "test")
+    settings = replace(
+        get_settings(), email_otp_provider="gmail_api", gmail_sender_email="sender@example.test",
+        gmail_oauth_client_id="mock-client", gmail_oauth_client_secret="mock-secret", gmail_oauth_refresh_token="mock-token",
+    )
+    assert _otp_provider_health(settings)["configured"]
+    admin = AuthenticatedUser(uuid.uuid4(), uuid.uuid4(), "pilot_admin", "admin@example.test", "admin", True, True, True)
+    with pytest.raises(HTTPException) as error:
+        admin_test_otp_delivery(admin_user=admin, settings=settings)
+    assert error.value.status_code == 502
+    assert error.value.detail == "Could not reach the email provider. Try again shortly."
 
 
 def test_gmail_and_brevo_https_port_443_senders(monkeypatch: pytest.MonkeyPatch) -> None:

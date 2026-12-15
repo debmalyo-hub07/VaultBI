@@ -32,7 +32,7 @@ Configure the repository-root `.env` privately before starting the servers.
 | `DEFAULT_TENANT_ID` | The workspace UUID used for seed data, sign-in, and optional planning |
 | `JWT_SECRET_KEY`, `OTP_HMAC_SECRET` | Two distinct random secrets. Generate each locally with `python -c 'import secrets; print(secrets.token_urlsafe(32))'` |
 | `APP_PUBLIC_ORIGIN` | The frontend's forwarded HTTPS origin, without a trailing path |
-| `EMAIL_OTP_PROVIDER` | `console` for private development. Use a configured sender for real delivery |
+| `EMAIL_OTP_PROVIDER` | `console` for development or test, `gmail_api` or `brevo` for inbox delivery |
 | `LLM_MODE`, `LLM_SYNTHETIC_TENANTS`, `GROQ_API_KEY` | Optional live planning settings described below |
 
 For a fresh database, run the migrations, grant `vaultbi_api` to the dedicated login you provisioned, then seed the workspace and its accounts. In the grant example, use the name of your actual API login.
@@ -100,6 +100,52 @@ psql -X -W "$vaultbi_conn" -v ON_ERROR_STOP=1 --single-transaction -f db/migrati
 ```
 
 Restart the backend. Set `REFRESH_TOKEN_TTL_DAYS=30` for the pilot if its existing environment sets a shorter value. Older sessions can expire on their original schedule until renewed through user activity or a fresh sign-in.
+
+## Send verification email through Brevo
+
+Verify the sender in Brevo and create a restricted API key with **Transactional email → All**. Use an authenticated domain you control for a branded sender address. Brevo can replace the From address for a free mailbox sender. [Brevo permissions](https://help.brevo.com/hc/en-us/articles/40158285046930-About-API-key-permissions) · [Brevo sender requirements](https://help.brevo.com/hc/en-us/articles/14925263522578-Comply-with-Gmail-Yahoo-and-Microsoft-s-requirements-for-email-senders)
+
+```dotenv
+EMAIL_OTP_PROVIDER=brevo
+BREVO_API_KEY=
+BREVO_SENDER_EMAIL=
+```
+
+Store the key in the backend secret store or ignored `.env`. Restart FastAPI and send one code from **Governance & OTP → Verification email**. Check the From address in the inbox. For OTPs and invitations, use **Never store previews** in Brevo's transactional retention settings. [Brevo retention settings](https://help.brevo.com/hc/en-us/articles/4415743225746)
+
+## Send verification email from Gmail
+
+1. In Google Cloud, enable the Gmail API and configure the OAuth consent screen. Create a **Web application** OAuth client with `https://developers.google.com/oauthplayground` as its authorized redirect URI. If the consent screen is in Testing, add the dedicated sender account as a test user. [Google Cloud OAuth setup](https://developers.google.com/workspace/guides/configure-oauth-consent)
+2. In OAuth Playground settings, select **Use your own OAuth credentials** and enter that client ID and secret. Use offline access and authorize only `https://www.googleapis.com/auth/gmail.send` while signed in as the dedicated sender. Exchange the code and keep the refresh token in your secret store. [OAuth Playground](https://developers.google.com/oauthplayground/) · [Gmail scopes](https://developers.google.com/workspace/gmail/api/auth/scopes)
+3. Set the following in the backend runtime's secret store or the ignored root `.env` for your private pilot. Use the Gmail address that authorized the grant as the sender.
+
+   ```dotenv
+   EMAIL_OTP_PROVIDER=gmail_api
+   GMAIL_SENDER_EMAIL=
+   GMAIL_OAUTH_CLIENT_ID=
+   GMAIL_OAUTH_CLIENT_SECRET=
+   GMAIL_OAUTH_REFRESH_TOKEN=
+   ```
+
+4. Restart FastAPI. In **Governance & OTP → Verification email**, confirm it shows Gmail API and send one test code to an inbox you control. Confirm the email arrived, then test signup and resend with a synthetic account and test one admin invitation. VaultBI sends codes to each intended recipient from the configured sender account.
+
+External OAuth apps in Google's Testing status can receive refresh tokens that expire after seven days for Gmail scopes. Review Google's requirements before using this sender for ongoing delivery. Console delivery is reserved for development and test. [Google refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)
+
+## Enable Google sign-in and account linking
+
+1. Install the current backend dependencies and apply `db/migrations/011_google_sign_in.sql` using the database owner connection. Apply pending migrations in order to the intended pilot database.
+2. In Google Cloud, configure a **Web application** OAuth client for user sign-in. Use a separate client if Gmail delivery remains active. Add the exact frontend callback under **Authorized redirect URIs**. For the Windows checkout the callback is `http://localhost:3000/api/proxy/auth/google/callback`. For Codespaces or deployment, use the HTTPS value of `APP_PUBLIC_ORIGIN` followed by `/api/proxy/auth/google/callback`. If the app is in Testing, add the Google accounts that will sign in as test users. [Google web client setup](https://developers.google.com/workspace/guides/create-credentials)
+3. Set the login client's credentials in the backend's ignored `.env` or secret store and restart FastAPI. The sign-in option appears when both values are set. VaultBI requests `openid email` from this client. [Google OpenID Connect scopes](https://developers.google.com/identity/openid-connect/openid-connect#authenticationuriparameters)
+
+   ```dotenv
+   GOOGLE_SIGN_IN_CLIENT_ID=
+   GOOGLE_SIGN_IN_CLIENT_SECRET=
+   ```
+
+4. For an existing verified workspace account, sign in with the current password, then go to **Profile → Sign-in methods → Link Google account**. Confirm the VaultBI password and select the Google account with the same email. Signing in with Google then opens the original profile, role, and history.
+5. For a new account, use **Sign up with Google**. It starts with the Executive Viewer role. To enable password sign-in, open **Profile → Sign-in methods**, confirm the linked Google account, and select **Set password**. Without that setup, the password form returns its normal invalid-credentials response.
+
+The administrator portal uses its dedicated sign-in. The Gmail sender credentials continue to handle OTP and invitation delivery. Avoid logging query strings for `/api/proxy/auth/google/callback` in deployment access logs.
 
 ## Invite an administrator
 

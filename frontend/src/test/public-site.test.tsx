@@ -65,6 +65,19 @@ describe("VaultBI public site", () => {
     expect(screen.queryByRole("link", { name: /admin portal|sign in|create an account/i })).not.toBeInTheDocument();
   });
 
+  it("keeps signed-out workspace access and the demo in the public navigation", () => {
+    const { container } = render(<><LandingNavbar /><SiteFooter /></>);
+    const header = screen.getByRole("banner");
+    const desktop = header.querySelector<HTMLElement>(".site-nav-actions")!;
+    expect(within(desktop).getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/login");
+    fireEvent.click(within(header).getByText("Site menu"));
+    const mobile = screen.getByRole("navigation", { name: "Mobile navigation" });
+    expect(within(mobile).getByRole("link", { name: "Finance demo" })).toHaveAttribute("href", "/demo");
+    expect(within(screen.getByRole("navigation", { name: "Footer access" })).getByRole("link", { name: "Sign in" }))
+      .toHaveAttribute("href", "/login");
+    expect(container.querySelector('a[href^="/admin"]')).toBeNull();
+  });
+
   it("persists paused effects when the public site mounts again", async () => {
     const key = "vaultbi-site-effects";
     window.localStorage.removeItem(key);
