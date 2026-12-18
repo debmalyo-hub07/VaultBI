@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import base64
-import json
 import uuid
 from dataclasses import replace
+from email import policy
+from email.parser import BytesParser
 
 import httpx
 import jwt
@@ -202,8 +203,12 @@ def test_gmail_and_brevo_https_port_443_senders(monkeypatch: pytest.MonkeyPatch)
     assert receipt == "gmail:msg_123"
     assert calls[0][0] == "https://oauth2.googleapis.com/token"
     assert calls[1][0] == "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
-    raw_mime = base64.urlsafe_b64decode(calls[1][1]["json"]["raw"].encode("ascii")).decode("utf-8")
-    assert "123456" in raw_mime
+    raw_mime = base64.urlsafe_b64decode(calls[1][1]["json"]["raw"])
+    message = BytesParser(policy=policy.default).parsebytes(raw_mime)
+    assert message["From"].addresses[0].display_name == "VaultBI Security"
+    assert message.get_content_type() == "multipart/alternative"
+    for part in ("plain", "html"):
+        assert "123456" in message.get_body((part,)).get_content()
 
     brevo_sender = BrevoRestOtpSender(api_key="xkeysib-demo", sender_email="noreply@example.com")
     brevo_receipt = brevo_sender.send_otp(
@@ -215,7 +220,27 @@ def test_gmail_and_brevo_https_port_443_senders(monkeypatch: pytest.MonkeyPatch)
     assert brevo_receipt == "brevo:<brevo-1>"
     assert calls[2][0] == "https://api.brevo.com/v3/smtp/email"
     assert calls[2][1]["headers"]["api-key"] == "xkeysib-demo"
-    assert "654321" in json.dumps(calls[2][1]["json"])
+    payload = calls[2][1]["json"]
+    assert payload["sender"] == {"name": "VaultBI Security", "email": "noreply@example.com"}
+    assert "VaultBI" in payload["subject"] and "654321" not in payload["subject"]
+    for field in ("textContent", "htmlContent"):
+        assert "654321" in payload[field] and "10 minutes" in payload[field]
+
+    brevo_sender.send_otp(
+        to_email="bob@example.com", username="<b>Sam</b>", otp_code="012345",
+        expires_minutes=1, role_change=True,
+    )
+    role = calls[-1][1]["json"]
+    assert "role change" in role["subject"]
+    assert "&lt;b&gt;Sam&lt;/b&gt;" in role["htmlContent"]
+    assert "012345" in role["htmlContent"] and "1 minute " in role["textContent"]
+
+    link = "https://example.test/admin/accept-invitation#sample-token"
+    brevo_sender.send_admin_invitation(to_email="bob@example.com", link=link)
+    invite = calls[-1][1]["json"]
+    assert invite["htmlContent"].count(link) == 1
+    assert f'href="{link}"' in invite["htmlContent"]
+    assert link in invite["textContent"] and "24 hours" in invite["textContent"]
 
     # Incomplete config fails loudly
     with pytest.raises(EmailDeliveryError):
