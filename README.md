@@ -80,9 +80,12 @@ Check the database-backed API with `curl -fsS http://127.0.0.1:8000/healthz`, th
 Run the database suite on an isolated synthetic database before updating the pilot. The rollout runner uses a disposable PostgreSQL 18 container, applies migrations, and runs with simulated Groq and email delivery. With Docker and the project dependencies installed, run:
 
 ```bash
+source .venv/bin/activate
 python -m pip install -e '.[dev]'
 bash tests/run-codespaces-rollout.sh mock
 ```
+
+Use Python 3.12 to match CI. The runner checks the active virtual environment, the project virtual environment, then Python on PATH. It accepts Python 3.12 and 3.13 and stops before starting Docker if neither is available. If the default Python is 3.14, create the environment with `python3.12 -m venv .venv` before activating it.
 
 The **Synthetic checks** GitHub Actions workflow runs the same backend suite and the frontend tests and build. It uses manual dispatch and requires no repository secrets. The workflow must be on the default branch before an operator can select a branch and dispatch it from the Actions tab.
 

@@ -16,10 +16,27 @@ esac
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export PYTHON_DOTENV_DISABLED=1 APP_ENV=test EMAIL_OTP_PROVIDER=console
 unset DATABASE_URL_DIRECT DATABASE_URL_POOLER DATABASE_URL_RUNTIME
-python -c 'import pglast; print("PostgreSQL parser:", pglast.get_postgresql_version())'
+interpreters=()
+if [[ -n ${VIRTUAL_ENV:-} ]]; then
+  interpreters+=("$VIRTUAL_ENV/bin/python" "$VIRTUAL_ENV/Scripts/python.exe")
+fi
+interpreters+=(.venv/bin/python .venv/Scripts/python.exe python3.12 python3.13 python3 python)
+python_bin=""
+for candidate in "${interpreters[@]}"; do
+  if "$candidate" -c 'import sys; sys.exit(sys.version_info[:2] not in ((3, 12), (3, 13)))' 2>/dev/null; then
+    python_bin=$candidate
+    break
+  fi
+done
+if [[ -z $python_bin ]]; then
+  echo "VaultBI requires Python 3.12 or 3.13. Create a Python 3.12 virtual environment as described in README.md." >&2
+  exit 1
+fi
+"$python_bin" --version
+"$python_bin" -c 'import pglast; print("PostgreSQL parser:", pglast.get_postgresql_version())'
 
-owner_password=$(python -c 'import secrets; print(secrets.token_hex(24))')
-runtime_password=$(python -c 'import secrets; print(secrets.token_hex(24))')
+owner_password=$("$python_bin" -c 'import secrets; print(secrets.token_hex(24))')
+runtime_password=$("$python_bin" -c 'import secrets; print(secrets.token_hex(24))')
 if [[ ${GITHUB_ACTIONS:-} == true ]]; then
   printf '::add-mask::%s\n' "$owner_password" "$runtime_password"
 fi
@@ -40,16 +57,16 @@ docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d vaultbi_test_rol
 export VAULTBI_TEST_DATABASE_URL="postgresql://postgres:${owner_password}@127.0.0.1:${port}/vaultbi_test_rollout"
 export VAULTBI_TEST_RUNTIME_URL="postgresql://vaultbi_runtime_test:${runtime_password}@127.0.0.1:${port}/vaultbi_test_rollout"
 unset VAULTBI_TEST_POOLER_URL
-DATABASE_URL_DIRECT="$VAULTBI_TEST_DATABASE_URL" python -m app.db.migrate
+DATABASE_URL_DIRECT="$VAULTBI_TEST_DATABASE_URL" "$python_bin" -m app.db.migrate
 docker exec -i "$container" psql -X -U postgres -d vaultbi_test_rollout -v ON_ERROR_STOP=1 <<SQL
 CREATE ROLE vaultbi_runtime_test LOGIN PASSWORD '$runtime_password';
 GRANT vaultbi_api TO vaultbi_runtime_test WITH INHERIT TRUE, SET TRUE;
 SQL
 
 if [[ ${1:-mock} == live ]]; then
-  python -m pytest tests/phase3/test_pilot_eval.py -s -q
+  "$python_bin" -m pytest tests/phase3/test_pilot_eval.py -s -q
 elif [[ ${GITHUB_ACTIONS:-} == true ]]; then
-  python -m pytest tests -q -ra --show-capture=no
+  "$python_bin" -m pytest tests -q -ra --show-capture=no
 else
-  python -m pytest tests -s -q -ra
+  "$python_bin" -m pytest tests -s -q -ra
 fi
