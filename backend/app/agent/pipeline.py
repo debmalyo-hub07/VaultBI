@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -22,6 +23,7 @@ from app.agent.formatter import (
 )
 from app.agent.golden_seed import retrieve_golden_examples
 from app.agent.memory import analysis_context, load_thread_memory, save_chat_message
+from app.agent.settlements import resolve_settlements
 from app.agent.llm_router import FreeCloudLlmRouter, LlmRouterError, SqlGenerationDecision
 from app.auth.rbac import AppRole, get_role_capability
 from app.config import Settings
@@ -45,6 +47,19 @@ _RETRYABLE_AST_CODES = frozenset(
     }
 )
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+# A standalone ranking without a metric or grouping cannot define a query.
+_BARE_RANKING = re.compile(
+    r"(?:please )?(?:(?:show(?: me)?|find|list|rank|what is|which is) )?(?:the )?"
+    r"(?:best|worst|top|bottom)(?:[ \u2010\u2011-]performing)? (?:groups?|segments?|cohorts?)[.?!]*",
+    re.IGNORECASE,
+)
+_EXAMPLES = {
+    "admin": ("Settled USD volume by merchant", "Approval rate by payment method"),
+    "finance_analyst": ("Settled USD volume by merchant", "Approval rate by card brand"),
+    "compliance_officer": ("Dispute count by merchant", "AML alert count by merchant category"),
+    "executive_viewer": ("Settled USD volume by merchant tier", "Approval rate by merchant tier"),
+}
 
 
 @dataclass(frozen=True)
@@ -182,6 +197,31 @@ async def run_bi_agent_turn(
         yield AgentStreamEvent("finish", {"finishReason": "stop", "thread_id": str(tid), "audit_id": str(audit_id)})
         return
 
+    provider_latency_ms = 0
+
+    def clarify(prompt: str, choices: tuple[str, ...]) -> list[AgentStreamEvent]:
+        if not prompt or len(choices) < 2:
+            prompt = "Which metric, grouping and date range should I use? Choose an example or enter your own."
+            choices = tuple(f"{example} over the last 30 calendar days" for example in _EXAMPLES[user_role])
+        artifact = {"clarification_chips": list(choices), "question": prompt, "thread_id": str(tid)}
+        save_message(
+            conn, thread_id=tid, tenant_id=tenant_id, user_id=user_id, user_role=user_role,
+            role="assistant", content_redacted=prompt, status="clarification_required", artifact_json=artifact,
+        )
+        return [
+            AgentStreamEvent("data-clarification", artifact),
+            AgentStreamEvent("text-delta", {"delta": prompt}),
+            AgentStreamEvent("finish", {
+                "finishReason": "stop", "thread_id": str(tid), "provider_latency_ms": provider_latency_ms,
+            }),
+        ]
+
+    if (not memory.context and not memory.history and router.configured_for(tenant_id)
+            and _BARE_RANKING.fullmatch(" ".join(question_redacted.split()))):
+        for event in clarify("", ()):
+            yield event
+        return
+
     yield AgentStreamEvent("data-stage-status", {"stage": "planning", "label": "Retrieving schema & planning SQL"})
 
     cap = get_role_capability(user_role)
@@ -197,7 +237,6 @@ async def run_bi_agent_turn(
     ast_res: AstValidationResult | None = None
     explain_res: ExplainResult | None = None
     repair_feedback: str | None = None
-    provider_latency_ms = 0
 
     # Initial attempt + up to 2 fast bounded repair attempts
     for attempt in range(3):
@@ -228,30 +267,10 @@ async def run_bi_agent_turn(
             })
             return
 
+        decision = resolve_settlements(decision, question_redacted, memory.context, user_role, settings.max_query_rows)
         if decision.status == "clarify":
-            chips = list(decision.clarification_chips) or [
-                "Last 30 days",
-                "Settled volume (GPV)",
-                "Approval rate",
-            ]
-            clarify_q = decision.clarification_question or "Could you clarify which metric and timeframe you want?"
-            artifact_payload = {"clarification_chips": chips, "question": clarify_q, "thread_id": str(tid)}
-            save_message(
-                conn,
-                thread_id=tid,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                user_role=user_role,
-                role="assistant",
-                content_redacted=clarify_q,
-                status="clarification_required",
-                artifact_json=artifact_payload,
-            )
-            yield AgentStreamEvent("data-clarification", artifact_payload)
-            yield AgentStreamEvent("text-delta", {"delta": clarify_q})
-            yield AgentStreamEvent("finish", {
-                "finishReason": "stop", "thread_id": str(tid), "provider_latency_ms": provider_latency_ms,
-            })
+            for event in clarify(decision.clarification_question, decision.clarification_chips):
+                yield event
             return
 
         if decision.status == "out_of_scope":
@@ -454,12 +473,15 @@ async def run_bi_agent_turn(
             statement_timeout_ms=settings.statement_timeout_ms,
         )
 
-    math_res = compute_deterministic_metrics(cols, raw_rows)
+    # Keep the complete bounded reporting series in both the table and chart.
+    preview_limit = settings.max_query_rows if "effective_date" in cols and "gpv_minor" in cols else 50
+    math_res = compute_deterministic_metrics(cols, raw_rows, preview_limit=preview_limit)
     vega_spec = build_inline_vega_lite_spec(
         cols,
         raw_rows,
         title=decision.metric_focus or question_redacted[:60],
         preferred_chart_type=decision.preferred_chart_type,
+        preview_limit=preview_limit,
     )
     plain_sql_summary = explain_sql_plain_english(
         referenced_views=ast_res.referenced_views,

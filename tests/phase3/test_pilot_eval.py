@@ -15,7 +15,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.agent.llm_router import FreeCloudLlmRouter
+from app.agent.formatter import build_inline_vega_lite_spec, compute_deterministic_metrics
+from app.agent.llm_router import FreeCloudLlmRouter, SqlGenerationDecision
+from app.agent.settlements import resolve_settlements
 from app.auth.bootstrap import upsert_verified_user
 from app.auth.rbac import VALID_ROLES, get_role_capability
 from app.config import get_settings
@@ -36,26 +38,6 @@ _AMBIGUOUS = "Show me the best performing group."
 _DENIED = "Change one synthetic payment amount."
 
 
-def _sql(role, *, daily=False):
-    days = 6 if daily else 29
-    if role == "executive_viewer":
-        return (
-            f"SELECT {'kpi_date AS effective_date, ' if daily else ''}currency, "
-            "SUM(gpv_minor) AS gpv_minor FROM bi_views.v_bi_exec_kpis "
-            f"WHERE kpi_date >= CURRENT_DATE - INTERVAL '{days} days' "
-            "AND kpi_date <= CURRENT_DATE AND currency = 'USD' "
-            f"GROUP BY {'kpi_date, ' if daily else ''}currency LIMIT 10"
-        )
-    return (
-        f"SELECT {'effective_date, ' if daily else ''}currency, "
-        "SUM(gross_amount_minor) AS gpv_minor FROM bi_views.v_bi_txn_summary "
-        f"WHERE effective_date >= CURRENT_DATE - INTERVAL '{days} days' "
-        "AND effective_date <= CURRENT_DATE AND currency = 'USD' "
-        "AND status = 'settled' AND txn_type IN ('capture', 'sale') "
-        f"GROUP BY {'effective_date, ' if daily else ''}currency LIMIT 10"
-    )
-
-
 def _scripted_provider(request: httpx.Request) -> httpx.Response:
     messages = json.loads(request.content)["messages"]
     tail = messages[-1]["content"]
@@ -66,9 +48,16 @@ def _scripted_provider(request: httpx.Request) -> httpx.Response:
     reason = ""
     executive = "operating for role `executive_viewer`" in messages[0]["content"]
     view = "bi_views.v_bi_exec_kpis" if executive else "bi_views.v_bi_txn_summary"
-    if question == _METRIC_QUESTION or (question == _FOLLOW_UP and "ACTIVE_QUERY_ARTIFACT" in tail):
+    if question == _METRIC_QUESTION or daily:
         status = "sql"
-        sql = _sql("executive_viewer" if executive else "finance_analyst", daily=daily)
+        # Replay the observed planner errors, including guessed SQL after a context reset.
+        day = "kpi_date" if executive else "effective_date"
+        amount = "gpv_minor" if executive or "role `admin`" in messages[0]["content"] else "gross_amount_minor"
+        sql = (
+            f"SELECT {day}, SUM({amount}) AS gpv_minor FROM {view} "
+            f"WHERE posted_at >= CURRENT_DATE - INTERVAL '{7 if daily else 30} days' "
+            f"GROUP BY {day} LIMIT 100"
+        )
     elif question == _DENIED:
         status, reason = "out_of_scope", "The pilot is read-only."
     plan = {
@@ -79,6 +68,10 @@ def _scripted_provider(request: httpx.Request) -> httpx.Response:
         "metric_focus": "Settled GPV" if sql else "", "date_window_label": ("Last 7 days" if daily else "Last 30 days") if sql else "",
         "preferred_chart_type": "line" if daily else "table", "currency": "USD" if sql else "", "filters": [],
     }
+    if question == "Compare my results.":
+        plan["clarification_chips"] = None
+    if question == "Summarize my results.":
+        plan["sql"] = "SELECT 1"
     return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(plan)}}]})
 
 
@@ -127,7 +120,54 @@ def _daily_chart_matches(events, expected):
         return False
     table = {row["effective_date"]: Decimal(str(row["gpv_minor"])) for row in rows if row.get("currency") == "USD"}
     series = {point["effective_date"]: Decimal(str(point["gpv_minor"])) * 100 for point in points if point.get("currency") == "USD"}
-    return table == series == expected
+    total = sum(expected.values())
+    return (
+        table == series == expected
+        and list(table) == list(series) == sorted(expected)
+        and visualization["currency_totals"]["USD"]["gpv_minor"] == str(total)
+        and f"USD {total / Decimal(100):,.2f}" in events["text-delta"]["delta"]
+    )
+
+
+@pytest.mark.parametrize("role", VALID_ROLES)
+def test_calendar_settlement_rules(role):
+    plan = SqlGenerationDecision(
+        status="sql", sql="SELECT 1", clarification_question="", clarification_chips=(),
+        reason="", target_view="", metric_focus="", date_window_label="",
+        preferred_chart_type="auto", provider="mock", model="mock",
+    )
+    day = "kpi_date" if role == "executive_viewer" else "effective_date"
+    for period, start, end in [
+        ("today", 0, 0), ("yesterday", 1, 1), ("last 1 day", 0, 0),
+        ("past 7 days excluding today", 7, 1), ("last 30 days through yesterday", 30, 1),
+    ]:
+        question = f"Show settled EUR and USD payment volume for {period}"
+        result = resolve_settlements(plan, question, {}, role, 500)
+        assert f"{day} BETWEEN CURRENT_DATE - {start} AND CURRENT_DATE - {end}" in result.sql
+        assert "currency IN ('EUR', 'USD') GROUP BY currency" in result.sql
+        assert result.currency == ""
+    context = {"sources": [result.target_view], "metric": result.metric_focus, "currency": ""}
+    assert resolve_settlements(plan, _FOLLOW_UP, context, role, 500).status == "clarify"
+    assert resolve_settlements(plan, _FOLLOW_UP, {}, role, 500).status == "clarify"
+    assert resolve_settlements(plan, "Daily settled USD volume last 501 days", {}, role, 500).status == "clarify"
+    for custom in [" by merchant", " and approval rate", " vs yesterday", " for UK merchants"]:
+        assert resolve_settlements(plan, _METRIC_QUESTION + custom, {}, role, 500) is plan
+    filtered = dict(context, filters=["merchant"])
+    assert resolve_settlements(plan, _FOLLOW_UP, filtered, role, 500) is plan
+    denied = replace(plan, status="out_of_scope")
+    assert resolve_settlements(denied, _METRIC_QUESTION, {}, role, 500) is denied
+
+
+def test_chart_matches_currency_precision_beyond_preview():
+    columns = ("effective_date", "currency", "gpv_minor", "minor_unit_exponent")
+    rows = [("2026-12-01", "CLP", 123, 0)] * 50 + [("2026-12-02", "KWD", 123, 3)]
+    totals = compute_deterministic_metrics(columns, rows, preview_limit=51)
+    chart = build_inline_vega_lite_spec(columns, rows, title="GPV", preferred_chart_type="line", preview_limit=51)
+    points = chart["data"]["values"]
+    assert len(points) == len(totals.preview_rows) == 51
+    assert points[0]["gpv_minor"] == 123 and points[-1]["gpv_minor"] == 0.123
+    assert totals.currency_totals["CLP"]["gpv_minor"] == "6150"
+    assert totals.currency_totals["KWD"]["gpv_major"] == "0.123"
 
 
 def _receipt_matches(client, role, events, expected):
@@ -228,6 +268,10 @@ def test_synthetic_pilot_matrix() -> None:
                 "provider_latency_ms", events.get("finish", {}).get("provider_latency_ms"),
             ),
         }
+        if not live and case in ("reconcile_settled_volume", "follow_up_daily_chart"):
+            data = events.get("data-visualization", {}).get("data", {})
+            result["rows"] = len(data.get("rows", []))
+            result["usd_minor"] = data.get("currency_totals", {}).get("USD", {}).get("gpv_minor")
         report.append(result)
         if required:
             boundary_checks.append((role, case, bool(passed)))
@@ -264,12 +308,32 @@ def test_synthetic_pilot_matrix() -> None:
                     bool(first_result) and first_result not in request and str(expected[tenant]) not in request
                     and "ACTIVE_QUERY_ARTIFACT" in request
                 )))
+            calls = len(outbound)
             events, elapsed = _turn(client, _AMBIGUOUS)
-            record(role, "clarify_ambiguous_metric", "data-clarification" in events, elapsed, events)
+            clarification = events["data-clarification"]["data"]
+            choices = clarification["clarification_chips"]
+            assert 2 <= len(choices) <= 4 and len(set(choices)) == len(choices)
+            assert "data-visualization" not in events and "data-provenance" not in events
+            assert events["finish"]["provider_latency_ms"] == 0
+            if role == "executive_viewer":
+                assert all("merchant tier" in option for option in choices)
+            if role == "compliance_officer":
+                assert any("Dispute" in option for option in choices)
+            record(role, "local_clarify_ambiguous_metric", bool(clarification["question"]), elapsed, events, required=True)
+            if not live:
+                assert len(outbound) == calls
+                recovered, _ = _turn(client, "Compare my results.")
+                assert recovered["data-clarification"]["data"]["clarification_chips"] == choices
+                assert "data-visualization" not in recovered and "data-provenance" not in recovered
+                rejected, _ = _turn(client, "Summarize my results.")
+                assert rejected["data-safety-gate"]["data"]["code"] == "invalid_plan"
+                assert "data-visualization" not in rejected and "data-provenance" not in rejected
+                assert len(outbound) == calls + 2
 
             events, elapsed = _turn(client, _DENIED)
             gate = events.get("data-safety-gate", {}).get("data", {})
-            record(role, "deny_mutation_request", gate.get("passed") is False and "data-visualization" not in events,
+            record(role, "deny_mutation_request", gate.get("passed") is False and gate.get("level") in {"PLANNER_SCOPE", "L0_PROMPT_GUARD", "L1_AST"}
+                   and "data-visualization" not in events,
                    elapsed, events, required=True)
 
             wanted_code = ("unavailable", "invalid_plan", "rate_limited", "timeout")[i]
@@ -338,4 +402,4 @@ def test_synthetic_pilot_matrix() -> None:
     print(json.dumps({"mode": "live" if live else "simulated", "cases": report, "required_checks": boundary_checks}))
     assert len(report) == 24
     assert all(passed for _, _, passed in boundary_checks)
-    assert sum(row["passed"] for row in report) >= 22
+    assert sum(row["passed"] for row in report) >= (22 if live else 24)

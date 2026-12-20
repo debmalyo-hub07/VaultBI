@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import re
 import time
 import uuid
@@ -10,12 +12,13 @@ from dataclasses import dataclass
 from typing import Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.config import Settings
 from app.security.dlp import scan_and_redact
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+_LOG = logging.getLogger(__name__)
 
 _HEURISTIC_INJECTION_PATTERNS = (
     re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions", re.IGNORECASE),
@@ -30,7 +33,7 @@ _PROVIDER_MESSAGES = {
     "rate_limited": "The model reached its request limit. Try again later.",
     "timeout": "The model timed out. Try again.",
     "credentials": "The model credentials were rejected. Contact your workspace administrator.",
-    "invalid_plan": "The model returned an invalid analysis plan. Try rephrasing your question.",
+    "invalid_plan": "I couldn't validate the analysis, so no query ran. Try again with a metric and date range.",
     "unavailable": "The model service is unavailable. Try again later.",
     "sensitive_context": "Sensitive information was detected in the analysis context.",
 }
@@ -106,6 +109,33 @@ def _safe_provider_content(text: str) -> str:
     if any(finding.finding_type in _BLOCKED_FINDINGS for finding in result.findings):
         raise LlmRouterError("sensitive_context")
     return result.redacted_text
+
+
+def _parse_plan(content: str) -> _PlanResponse:
+    try:
+        return _PlanResponse.model_validate_json(content)
+    except ValidationError as exc:
+        # Recover presentation fields only. Never repair or infer executable fields.
+        fields = {"clarification_question", "clarification_chips"}
+        if any(not e["loc"] or e["loc"][0] not in fields for e in exc.errors(include_input=False)):
+            raise
+        raw = json.loads(content)
+        if raw.get("status") != "clarify" or raw.get("sql") != "":
+            raise
+        return _PlanResponse.model_validate({**raw, "clarification_question": "", "clarification_chips": []})
+
+
+def _clarification(plan: _PlanResponse) -> tuple[str, tuple[str, ...]]:
+    question = _safe_provider_content(plan.clarification_question).strip()
+    choices: dict[str, str] = {}
+    for value in plan.clarification_chips:
+        chip = " ".join(_safe_provider_content(value).split())
+        if chip and len(chip) <= 100:
+            choices.setdefault(chip.casefold(), chip)
+    if plan.status == "clarify" and (not question or len(question) > 240 or len(choices) < 2):
+        _LOG.info("Using local clarification examples for incomplete planner suggestions")
+        return "", ()
+    return question[:240], tuple(choices.values())[:4]
 
 
 def build_cached_messages(
@@ -213,12 +243,16 @@ class FreeCloudLlmRouter:
         if not response.is_success:
             raise failure("unavailable" if response.status_code >= 500 else "invalid_plan")
 
+        stage = "response envelope"
         try:
             data = response.json()
             choice = data["choices"][0]
+            stage = "completion status"
             if choice["finish_reason"] != "stop":
                 raise ValueError("Incomplete response")
-            plan = _PlanResponse.model_validate_json(choice["message"]["content"])
+            stage = "plan schema"
+            plan = _parse_plan(choice["message"]["content"])
+            stage = "SQL consistency"
             if plan.status == "sql":
                 if not plan.sql.strip() or len(plan.sql) > 5000:
                     raise ValueError("Missing or oversized query")
@@ -226,18 +260,15 @@ class FreeCloudLlmRouter:
                     raise failure("sensitive_context")
             elif plan.sql.strip():
                 raise ValueError("Non-query plan included SQL")
-            if plan.status == "clarify" and (
-                not plan.clarification_question.strip() or not 2 <= len(plan.clarification_chips) <= 4
-                or any(not chip.strip() for chip in plan.clarification_chips)
-            ):
-                raise ValueError("Invalid clarification")
-            usage = data.get("usage") or {}
-            cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+            question, chips = _clarification(plan)
+            usage = data.get("usage")
+            details = usage.get("prompt_tokens_details") if isinstance(usage, dict) else None
+            cached = details.get("cached_tokens") if isinstance(details, dict) else None
             return SqlGenerationDecision(
                 status=plan.status,
                 sql=plan.sql,
-                clarification_question=_safe_provider_content(plan.clarification_question)[:240],
-                clarification_chips=tuple(_safe_provider_content(chip)[:100] for chip in plan.clarification_chips[:4]),
+                clarification_question=question,
+                clarification_chips=chips,
                 reason=_safe_provider_content(plan.reason)[:240],
                 target_view=plan.target_view,
                 metric_focus=_safe_provider_content(plan.metric_focus)[:80],
@@ -250,5 +281,6 @@ class FreeCloudLlmRouter:
                 cached_tokens=cached if type(cached) is int and cached >= 0 else 0,
                 latency_ms=round((time.perf_counter() - start) * 1000),
             )
-        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
+            _LOG.warning("Planner response rejected at %s", stage)
             raise failure("invalid_plan") from None

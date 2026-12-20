@@ -232,6 +232,7 @@ def test_chat_sse_clarification_hitl_approval_csv_and_isolation_on_neon(monkeypa
     audit_id = prov_evt["data"]["audit_id"]
     assert len(prov_evt["data"]["sql_hash_sha256"]) == 64
     assert viz_evt["data"]["rows"]
+    assert all("gpv_minor" in row and "currency" in row for row in viz_evt["data"]["rows"])
     assert len(scripted.recorded_histories[-1]) >= 2
 
     # 2b. Overview endpoint returns 30d KPI cards, chart & starter prompts
@@ -243,10 +244,16 @@ def test_chat_sse_clarification_hitl_approval_csv_and_isolation_on_neon(monkeypa
     # 3. OWASP-sanitized CSV download works for finance_analyst (`'=CMD('calc')` neutralized)
     csv_resp = analyst_client.get(f"/api/v1/chat/runs/{audit_id}/export.csv")
     assert csv_resp.status_code == 200
-    assert "'=CMD('calc')" in csv_resp.text
     file_hash = hashlib.sha256(csv_resp.content).hexdigest()
     assert csv_resp.headers["x-export-sha256"] == prov_evt["data"]["result_sha256"] == file_hash
     assert analyst_client.get(f"/api/v1/chat/runs/{audit_id}/export.csv").content == csv_resp.content
+
+    # The formula probe is a merchant detail field, absent from currency totals.
+    detail = analyst_client.post("/api/v1/chat/stream", json={"question": "Show merchant transaction details"})
+    detail_id = next(e["data"]["audit_id"] for e in _parse_sse_events(detail.text) if e["type"] == "data-provenance")
+    detail_csv = analyst_client.get(f"/api/v1/chat/runs/{detail_id}/export.csv")
+    assert detail_csv.status_code == 200
+    assert "'=CMD('calc')" in detail_csv.text
 
     # 4. Simulate lower EXPLAIN threshold to trigger real HITL approval pause
     settings_hitl = Settings(

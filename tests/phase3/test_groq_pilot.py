@@ -124,6 +124,56 @@ async def test_provider_failures_are_classified_and_sanitized(response, code) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("chips", [None, [], ["  "], ["USD"], ["USD", " usd "], [123, "EUR"], "USD"])
+async def test_broken_suggestions_request_local_examples(chips):
+    plan = _plan(status="clarify", sql="", clarification_question="Which currency?", clarification_chips=chips)
+    router = FreeCloudLlmRouter(_settings(), transport=httpx.MockTransport(lambda _: _reply(plan)))
+    decision = await _ask(router)
+    assert decision.status == "clarify" and decision.sql == ""
+    assert not decision.clarification_chips and not decision.clarification_question
+
+
+@pytest.mark.asyncio
+async def test_clean_suggestions_preserve_order_and_ignore_broken_usage_metadata():
+    plan = _plan(status="clarify", sql="", clarification_question=" Which currency? ",
+                 clarification_chips=["USD", " usd", " ", " EUR ", "GBP", "JPY", "CAD"])
+    response = httpx.Response(200, json={**_reply(plan).json(), "usage": {"prompt_tokens_details": "bad"}})
+    router = FreeCloudLlmRouter(_settings(), transport=httpx.MockTransport(lambda _: response))
+    decision = await _ask(router)
+    assert decision.clarification_chips == ("USD", "EUR", "GBP", "JPY")
+    assert decision.clarification_question == "Which currency?"
+    assert decision.cached_tokens == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    lambda: httpx.Response(200, text="private diagnostic"),
+    lambda: httpx.Response(200, json={"choices": []}),
+    lambda: _reply(_plan(status="clarify", sql="private diagnostic", clarification_chips=None)),
+    lambda: _reply(_plan(status="clarify", sql="", unknown="private diagnostic", clarification_chips=None)),
+    lambda: _reply(_plan(clarification_chips=None)),
+    lambda: _reply(_plan(status="out_of_scope", sql="private diagnostic")),
+])
+async def test_broken_contract_cannot_trigger_recovery_or_leak_payload(response, caplog):
+    router = FreeCloudLlmRouter(_settings(), transport=httpx.MockTransport(lambda _: response()))
+    with pytest.raises(LlmRouterError) as error:
+        await _ask(router)
+    assert error.value.code == "invalid_plan"
+    assert "Planner response rejected at" in caplog.text
+    assert "private diagnostic" not in caplog.text + str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_sensitive_suggestion_cannot_be_hidden_by_truncation():
+    plan = _plan(status="clarify", sql="", clarification_question="Which currency?",
+                 clarification_chips=["USD", "EUR", "GBP", "JPY", "4111111111111111"])
+    router = FreeCloudLlmRouter(_settings(), transport=httpx.MockTransport(lambda _: _reply(plan)))
+    with pytest.raises(LlmRouterError) as error:
+        await _ask(router)
+    assert error.value.code == "sensitive_context"
+
+
+@pytest.mark.asyncio
 async def test_canary_records_success_and_timeout_without_exposing_plans() -> None:
     def timed_out(_: httpx.Request):
         raise httpx.ReadTimeout("private diagnostic")
