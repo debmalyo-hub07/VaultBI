@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from psycopg_pool import PoolTimeout
 
+from app.agent.llm_router import PlannerBudget
 from app.api.admin_studio_routes import router as admin_studio_router
 from app.api.auth_routes import router as auth_router
 from app.api.chat_routes import router as chat_router
@@ -27,11 +28,12 @@ from app.db.connection import ActorPermissionChanged, connect_runtime, runtime_p
 async def _lifespan(app: FastAPI):
     # Each worker owns its clients. Lifespan state is scoped to its event loop.
     async with AsyncExitStack() as stack:
-        state = {"active_chat_turns": set()}
+        state = {}
         if url := os.getenv("DATABASE_URL_RUNTIME", "").strip():
             state["runtime_pool"] = stack.enter_context(runtime_pool(url))
             state["checkout_slots"] = asyncio.Semaphore(state["runtime_pool"].max_size)
         settings = get_settings()
+        state["planner_budget"] = PlannerBudget(settings)
         if settings.llm_mode == "synthetic_pilot" and settings.groq_api_key:
             state["planner_client"] = await stack.enter_async_context(httpx.AsyncClient())
         yield state

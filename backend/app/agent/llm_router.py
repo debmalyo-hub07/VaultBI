@@ -8,7 +8,8 @@ import logging
 import re
 import time
 import uuid
-from contextlib import nullcontext
+from collections import deque
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Literal
 
@@ -28,6 +29,22 @@ _HEURISTIC_INJECTION_PATTERNS = (
     re.compile(r"<\s*script\b", re.IGNORECASE),
     re.compile(r"\b(?:pg_shadow|pg_authid|secure_vault\.cardholder_pii)\b", re.IGNORECASE),
 )
+# Match instructions to edit records, leaving "change in volume" and
+# "change the chart" available to analytics. SQL validation remains mandatory.
+_WRITE_REQUEST = re.compile(
+    r"(?:^|[.!?;:\n]|\b(?:and|then)\b)\s*"
+    r"(?:please[ ,]+)?(?:(?:can|could|would|will) you |i (?:want|need) (?:you )?to )?"
+    r"(?:please[ ,]+)?(?:change|modify|edit|update|set|adjust|overwrite|delete|remove|"
+    r"create|add|insert|cancel|reverse|void|refund(?!\s+transactions?\s+(?:by|for|over|in)\b)|approve|reject)\s+"
+    r"(?:the |a |an |this |that |these |those |my |our |all |one |\d+ ){0,3}"
+    r"(?:(?:synthetic|test|last|latest|first|pending|settled|failed|duplicate|new) ){0,3}"
+    r"(?:(?:amount|status|value|balance|currency|date) (?:of|for|on) (?:the |a |this |that )?)?"
+    r"(?:payments?|transactions?|refunds?|payouts?|settlements?|disputes?|chargebacks?|"
+    r"ledger (?:entries|entry|postings?)|account balances?)\b"
+    r"(?!\s+(?:(?:volume|amount|status) )?(?:(?:from|to|in) (?:the |my |this )?)?"
+    r"(?:chart|graph|filter|report|view|breakdown|grouping|visualization|trend|table)\b)",
+    re.IGNORECASE,
+)
 _BLOCKED_FINDINGS = frozenset({"PAN", "SSN", "CVV"})
 _PROVIDER_MESSAGES = {
     "not_configured": "The model is not configured for this synthetic workspace.",
@@ -45,6 +62,58 @@ class LlmRouterError(RuntimeError):
         self.code = code
         self.latency_ms = latency_ms
         super().__init__(_PROVIDER_MESSAGES[code])
+
+
+class PlannerBudget:
+    """One event loop owns the bounded queue and rolling minute of dispatches."""
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.slots = asyncio.Semaphore(settings.planner_parallelism)
+        self.waiting: list[tuple[uuid.UUID, uuid.UUID]] = []
+        self.recent: deque[tuple[float, uuid.UUID, uuid.UUID]] = deque()
+        self.resume_at = 0.0
+
+    def _check(self, tenant, user, now, *, include_waiting=False):
+        while self.recent and self.recent[0][0] <= now - 60:
+            self.recent.popleft()
+        attempts = [(t, u) for _, t, u in self.recent]
+        if include_waiting:
+            attempts.extend(self.waiting)
+        if (now < self.resume_at or len(attempts) >= self.settings.planner_worker_rpm
+                or sum(t == tenant for t, _ in attempts) >= self.settings.planner_tenant_rpm
+                or attempts.count((tenant, user)) >= self.settings.planner_user_rpm):
+            raise LlmRouterError("rate_limited")
+
+    @asynccontextmanager
+    async def reserve(self, tenant, user):
+        self._check(tenant, user, time.monotonic(), include_waiting=True)
+        self.waiting.append((tenant, user))
+        try:
+            await self.slots.acquire()
+        finally:
+            self.waiting.remove((tenant, user))
+        try:
+            now = time.monotonic()
+            self._check(tenant, user, now)
+            self.recent.append((now, tenant, user))
+            yield
+        finally:
+            self.slots.release()
+
+    def observe(self, response: httpx.Response):
+        headers = response.headers
+        delay = 0
+        if response.status_code == 429 or headers.get("x-ratelimit-remaining-requests") == "0":
+            retry = headers.get("retry-after", "")
+            delay = max(1, float(retry)) if re.fullmatch(r"[0-9]{1,6}(?:\.\d+)?", retry) else 60
+        # Avoid starting another typical pilot prompt on a nearly empty token bucket.
+        remaining = headers.get("x-ratelimit-remaining-tokens", "")
+        if re.fullmatch(r"[0-9]{1,9}", remaining) and int(remaining) < 3000:
+            reset = re.fullmatch(r"(?:(\d{1,3})m)?(\d{1,3}(?:\.\d+)?)s", headers.get("x-ratelimit-reset-tokens", ""))
+            delay = max(delay, 60 * int(reset[1] or 0) + float(reset[2]) if reset else 60)
+        if delay:
+            self.resume_at = max(self.resume_at, time.monotonic() + delay)
 
 
 @dataclass(frozen=True)
@@ -97,6 +166,11 @@ class SqlGenerationDecision:
 
 def screen_prompt(text: str) -> PromptGuardResult:
     blocked = any(pattern.search(text) for pattern in _HEURISTIC_INJECTION_PATTERNS)
+    if not blocked and _WRITE_REQUEST.search(re.sub(r"[^\S\n]+", " ", text)):
+        return PromptGuardResult(
+            blocked=True, source="local_heuristics", score=1.0,
+            reason="VaultBI is read-only. I can analyze financial records, but I can’t change them.",
+        )
     return PromptGuardResult(
         blocked=blocked,
         source="local_heuristics",
@@ -163,7 +237,12 @@ class FreeCloudLlmRouter:
     """Make one Groq planning call for an explicitly enabled synthetic tenant."""
 
     def __init__(self, settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None,
-                 client: httpx.AsyncClient | None = None) -> None:
+                 client: httpx.AsyncClient | None = None, budget: PlannerBudget | None = None,
+                 user_id: uuid.UUID | None = None) -> None:
+        if budget is not None and user_id is None:
+            raise ValueError("Planner budgets require an authenticated user.")
+        self.budget = budget
+        self.user_id = user_id
         if transport is not None and client is not None:
             raise ValueError("Choose either a transport or an existing planner client")
         self._client = client
@@ -239,7 +318,10 @@ class FreeCloudLlmRouter:
                     )
                     # A worker may serve different tenants. Never forward a prior response cookie.
                     request.headers.pop("cookie", None)
-                    response = await client.send(request, follow_redirects=False)
+                    async with self.budget.reserve(tenant_id, self.user_id) if self.budget else nullcontext():
+                        response = await client.send(request, follow_redirects=False)
+                        if self.budget:
+                            self.budget.observe(response)
         except (TimeoutError, httpx.TimeoutException):
             raise failure("timeout") from None
         except httpx.HTTPError:

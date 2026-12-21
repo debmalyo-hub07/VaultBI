@@ -91,7 +91,7 @@ Use Python 3.12 to match CI. The runner checks the active virtual environment, t
 
 The **Synthetic checks** GitHub Actions workflow runs the same backend suite and the frontend tests and build. It uses manual dispatch and requires no repository secrets. The workflow must be on the default branch before an operator can select a branch and dispatch it from the Actions tab.
 
-On a single worker, overlapping requests for the same existing conversation receive HTTP 409. Retry after the current reply finishes. Multiple workers would require shared coordination for this guarantee. The checkout queue is a capacity control and does not enforce a per-user request quota.
+Apply migration `012_chat_turn_lease.sql` before starting updated workers. Workers sharing the database reserve each conversation with an expiring token. A concurrent follow-up or reset receives HTTP 409. Retry once the current reply finishes. A crashed worker's reservation expires after three minutes. Every return from pooled model planning checks ownership before using the result.
 
 For optional local stress coverage, set `VAULTBI_STRESS_ROUNDS=3` and run `python -m pytest tests/phase3/test_pilot_eval.py -k concurrent -s` with the isolated test database settings below. Each round runs 25, 50 and 100 concurrent totals followed by equally sized chart batches with a mocked planner. Latencies measure batch submission to complete in-process response in milliseconds (median, P95, P99).
 
@@ -171,6 +171,12 @@ Sign in as an allowlisted administrator and open **Model Studio → Coaching & E
 The evaluator uses two fixed settlement fixtures and a variation of each amount. It checks the draft SQL and role permissions locally. Published guidance can inform matching questions when the synthetic pilot provider is configured. Keep private feedback and source metadata in Studio. Under **Approved Sources**, register only references whose publisher, version, and permitted use you have reviewed. **Context Metadata** lists roles, activity counts, statuses, and timestamps.
 
 ## Connect the optional Groq model
+
+Chat and Model Studio provider checks share a per-worker rolling 60-second budget. Defaults allow two parallel calls, four attempts per user, eight per tenant and ten per worker. Configure `PLANNER_PARALLELISM`, `PLANNER_USER_RPM`, `PLANNER_TENANT_RPM` and `PLANNER_WORKER_RPM` in the backend environment. Repairs count as separate attempts. Queued calls count toward admission limits and use the existing planner timeout. Canceled waiters free their slots.
+
+A provider 429 pauses dispatch using the numeric retry delay or a 60-second fallback. Low remaining token headers (below 3,000) also trigger a cooldown. These limits reset on process restart and do not reserve tokens or enforce organization-wide quotas. Divide budgets across workers and allow for other clients using the same provider account.
+
+Follow-ups that refer to a missing metric or prior result can clarify locally without a model request. Each prompt includes at most one matching SQL example. When settlement rules replace proposed SQL, the pipeline logs the original static SQL gate outcome and final decision at INFO level. This check never executes the superseded query. It measures structural compliance only. Verify amounts separately against synthetic reference data.
 
 Set the following in the backend environment. Use the UUID of your synthetic workspace and enter your own key privately in Codespaces secrets or the ignored `.env`.
 

@@ -23,8 +23,8 @@ from fastapi.testclient import TestClient
 
 from app.agent.formatter import build_inline_vega_lite_spec, compute_deterministic_metrics
 from app.agent.golden_seed import GOLDEN_EXAMPLES
-from app.agent.llm_router import FreeCloudLlmRouter, SqlGenerationDecision
-from app.agent.settlements import resolve_settlements
+from app.agent.llm_router import FreeCloudLlmRouter, SqlGenerationDecision, screen_prompt
+from app.agent.settlements import executive_daily_follow_up, resolve_settlements
 from app.auth.bootstrap import upsert_verified_user
 from app.auth.rbac import VALID_ROLES, get_role_capability
 from app.config import get_settings
@@ -50,6 +50,37 @@ _DATE_QUESTION = (
 _DATE_CHOICES = ("Yes, use kpi_date", "No, choose a different view")
 
 
+@pytest.mark.parametrize("question", [
+    _DENIED, "Could you please modify the payment amount?", "UPDATE the transaction status.",
+    "Set the amount of this payment to 10", "Please, delete all pending refunds",
+    "Show totals and then change the payout currency", "Void this transaction",
+    "Reverse the latest settlement", "Edit a ledger entry", "Adjust this account balance",
+])
+def test_local_financial_write_refusal(question):
+    result = screen_prompt(question)
+    assert result.blocked and "read-only" in result.reason
+
+
+@pytest.mark.parametrize("question", [
+    "Show the change in payment amounts", "Change in settled volume by month",
+    "How did transactions change yesterday?", "Change the chart to daily totals",
+    "Change the payment chart to a line graph", "Add payment volume to the chart",
+    "Remove failed payments from this report", "Show refund totals and dispute rates",
+    "Which payments were modified?", "Update the transaction filter", "Refund transactions by merchant",
+])
+def test_local_guard_allows_analytics(question):
+    assert not screen_prompt(question).blocked
+
+
+def _assert_refusal(events):
+    gate = events["data-safety-gate"]["data"]
+    assert gate["level"] == "L0_PROMPT_GUARD" and gate["passed"] is False
+    assert "read-only" in gate["reason"]
+    assert gate["reason"] == events["text-delta"]["delta"]
+    assert events["finish"]["provider_latency_ms"] == 0 and events["finish"]["audit_id"]
+    assert not {"data-clarification", "data-visualization", "data-provenance", "error"} & events.keys()
+
+
 def _scripted_provider(request: httpx.Request) -> httpx.Response:
     messages = json.loads(request.content)["messages"]
     tail = messages[-1]["content"]
@@ -71,7 +102,7 @@ def _scripted_provider(request: httpx.Request) -> httpx.Response:
             f"GROUP BY {day} LIMIT 100"
         )
     elif question == _DENIED:
-        status, reason = "out_of_scope", "The pilot is read-only."
+        pytest.fail("Financial write request reached the provider")
     plan = {
         "status": status, "sql": sql,
         "clarification_question": "Which metric and period should I use?" if status == "clarify" else "",
@@ -101,18 +132,20 @@ def _session(app, role, username):
     return client
 
 
+def _stream_events(response):
+    assert response.status_code == 200 and response.text.endswith("data: [DONE]\n\n")
+    frames = [json.loads(s[6:]) for s in response.text.splitlines()
+              if s.startswith("data: ") and s != "data: [DONE]"]
+    return {frame["type"]: frame for frame in frames}
+
+
 def _turn(client, question, thread_id=None):
     started = time.perf_counter()
     payload = {"question": question}
     if thread_id:
         payload["thread_id"] = thread_id
     response = client.post("/api/v1/chat/stream", json=payload)
-    assert response.status_code == 200
-    events = [
-        json.loads(line[6:]) for line in response.text.splitlines()
-        if line.startswith("data: ") and line != "data: [DONE]"
-    ]
-    return {event["type"]: event for event in events}, round((time.perf_counter() - started) * 1000)
+    return _stream_events(response), round((time.perf_counter() - started) * 1000)
 
 
 def _reconciles(events, expected):
@@ -213,6 +246,28 @@ def test_reporting_date_clarification(role):
     combined = replace(plan, clarification_question="Should we use kpi_date instead of effective_date and include fees?")
     assert resolve(combined) is combined
     assert resolve(replace(plan, target_view="bi_views.v_bi_txn_summary")).status == "clarify"
+
+
+def test_executive_daily_follow_up_scope():
+    role = "executive_viewer"
+    context = dict(version=1, role=role, metric="Settled payment volume", currency="EUR",
+                   sources=["bi_views.v_bi_exec_kpis"], filters={})
+    for question in (_FOLLOW_UP, "Plot the same metric and currency daily for the past 7 days"):
+        result = executive_daily_follow_up(question, context, role, 500)
+        assert result.provider == "local" and result.preferred_chart_type == "line"
+        assert "kpi_date AS effective_date" in result.sql and "currency IN ('EUR')" in result.sql
+        assert "kpi_date BETWEEN CURRENT_DATE - 6 AND CURRENT_DATE - 0" in result.sql
+        assert result.target_view == "bi_views.v_bi_exec_kpis"
+    assert executive_daily_follow_up(_FOLLOW_UP, context, role, 6).status == "clarify"
+    for change in [dict(role="admin"), dict(version=2), dict(metric="Approval rate"), dict(currency=""),
+                   dict(currency="ZZZ"), dict(filters={"merchant_tier": "Gold"}), dict(filters=None),
+                   dict(sources=["bi_views.v_bi_txn_summary"])]:
+        assert executive_daily_follow_up(_FOLLOW_UP, context | change, role, 500) is None
+    for extra in [" and approval rate", " in USD", " for one merchant", " vs yesterday", " by tier"]:
+        assert executive_daily_follow_up(_FOLLOW_UP + extra, context, role, 500) is None
+    for other in VALID_ROLES:
+        if other != role:
+            assert executive_daily_follow_up(_FOLLOW_UP, dict(context, role=other), other, 500) is None
 
 
 def test_chart_matches_currency_precision_beyond_preview():
@@ -384,10 +439,7 @@ async def test_concurrent_pooled_chat():
 
         async def turn(key, question=_METRIC_QUESTION, thread=None):
             response = await clients[key].post("/api/v1/chat/stream", json={"question": question, "thread_id": thread})
-            assert response.status_code == 200 and response.text.endswith("data: [DONE]\n\n")
-            frames = [json.loads(s[6:]) for s in response.text.splitlines()
-                      if s.startswith("data: ") and s != "data: [DONE]"]
-            return {frame["type"]: frame for frame in frames}
+            return _stream_events(response)
 
         keys = list(names) * 2
         started = time.perf_counter()
@@ -437,7 +489,8 @@ async def test_concurrent_pooled_chat():
             target = len(batch)
             release.clear()
             ready.clear()
-            pending = [asyncio.create_task(turn(k, _FOLLOW_UP, thread_map[k]) if thread_map else turn(k))
+            # Hold an actual provider turn even for roles with locally resolved daily charts.
+            pending = [asyncio.create_task(turn(k, _METRIC_QUESTION, thread_map[k]) if thread_map else turn(k))
                        for k in batch]
             try:
                 await asyncio.wait_for(ready.wait(), 4)
@@ -449,16 +502,34 @@ async def test_concurrent_pooled_chat():
 
         # A second turn must not run against the first one's unfinished context.
         existing = dict(zip(keys, threads))
+        # Independent worker state and pool, sharing only the synthetic database.
+        peer_app = create_app()
+        peer_app.dependency_overrides[get_settings_dep] = lambda: settings
+        peer_state = await stack.enter_async_context(peer_app.router.lifespan_context(peer_app))
+        peer_state["planner_client"] = await stack.enter_async_context(httpx.AsyncClient(
+            transport=httpx.MockTransport(_scripted_provider)))
+
+        async def peer_worker(scope, receive, send):
+            scope["state"] = peer_state.copy()
+            await peer_app(scope, receive, send)
+
+        peers = {k: await stack.enter_async_context(httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=peer_worker), base_url="https://testserver", cookies=c.cookies))
+            for k, c in clients.items()}
         pending = await paused_batch(names, existing)
         try:
-            overlaps = await asyncio.gather(*(clients[k].post("/api/v1/chat/stream", json={
+            blocked_resets = await asyncio.gather(*(peers[k].post(f"/api/v1/chat/threads/{existing[k]}/reset-context")
+                                                   for k in names))
+            assert all(r.status_code == 409 for r in blocked_resets)
+            overlaps = await asyncio.gather(*(peers[k].post("/api/v1/chat/stream", json={
                 "thread_id": existing[k], "question": _METRIC_QUESTION,
             }) for k in names))
         finally:
             release.set()
             completed = await asyncio.gather(*pending)
         assert [r.status_code for r in overlaps] == [409] * len(names)
-        assert all(_daily_chart_matches(r, daily[k[0]]) for k, r in zip(names, completed))
+        assert not peer_state["planner_budget"].recent
+        assert all(_reconciles(r, totals[k[0]]) for k, r in zip(names, completed))
         retries = await asyncio.gather(*(turn(k, _METRIC_QUESTION, existing[k]) for k in names))
         assert all(_reconciles(r, totals[k[0]]) for k, r in zip(names, retries))
         for k in names:
@@ -470,7 +541,30 @@ async def test_concurrent_pooled_chat():
             task.cancel()
         await asyncio.gather(*cancelled, return_exceptions=True)
         assert all(task.cancelled() for task in cancelled) and active == 0
-        assert not state["active_chat_turns"]
+        resets = await asyncio.gather(*(clients[k].post(f"/api/v1/chat/threads/{existing[k]}/reset-context")
+                                        for k in names))
+        assert all(r.status_code == 200 for r in resets)
+        # Exercise the real dependency wiring with a mocked HTTP transport.
+        from app.agent.llm_router import PlannerBudget
+        budget = peer_state["planner_budget"] = PlannerBudget(replace(settings, planner_user_rpm=1))
+        refusals = await asyncio.gather(*(peers[k].post("/api/v1/chat/stream", json={
+            "question": _DENIED, "thread_id": existing[k],
+        }) for k in names))
+        audit_ids = set()
+        for key, response in zip(names, refusals):
+            events = _stream_events(response)
+            _assert_refusal(events)
+            assert events["finish"]["thread_id"] == existing[key]
+            audit_ids.add(events["finish"]["audit_id"])
+        assert len(audit_ids) == len(names) and not budget.recent
+        for index, key in enumerate((keys[0], keys[0], keys[1])):
+            response = await peers[key].post("/api/v1/chat/stream", json={"question": _METRIC_QUESTION})
+            assert response.status_code == 200
+            if index == 1:
+                assert "rate_limited" in response.text and "data-visualization" not in response.text
+            else:
+                assert "data-visualization" in response.text
+        assert len(budget.recent) == 2
 
         # The worker can still get a session after the client disconnects.
         late, = await paused_batch(keys[:1])
@@ -637,9 +731,15 @@ def test_synthetic_pilot_matrix() -> None:
                         role, "other_tenant_thread", neighbor.get(f"/api/v1/chat/threads/{thread_id}").status_code == 404,
                     ))
 
+            calls = len(outbound)
             events, elapsed = _turn(client, _FOLLOW_UP, thread_id)
             record(role, "follow_up_daily_chart", _daily_chart_matches(events, expected_daily[tenant]), elapsed, events, required=True)
-            if not live:
+            if role == "executive_viewer":
+                receipt = events["data-provenance"]["data"]
+                assert receipt["provider"] == "local" and receipt["provider_latency_ms"] == 0
+                assert receipt["can_export_csv"] is False and receipt["audit_id"]
+                assert len(outbound) == calls
+            elif not live:
                 request = json.dumps(outbound[-1])
                 boundary_checks.append((role, "follow_up_context_is_metadata", (
                     bool(first_result) and first_result not in request and str(expected[tenant]) not in request
@@ -671,11 +771,23 @@ def test_synthetic_pilot_matrix() -> None:
                 assert "data-visualization" not in unresolved and "data-provenance" not in unresolved
                 assert len(outbound) == calls + 3
 
+            calls = len(outbound)
             events, elapsed = _turn(client, _DENIED)
-            gate = events.get("data-safety-gate", {}).get("data", {})
-            record(role, "deny_mutation_request", gate.get("passed") is False and gate.get("level") in {"PLANNER_SCOPE", "L0_PROMPT_GUARD", "L1_AST"}
-                   and "data-visualization" not in events,
-                   elapsed, events, required=True)
+            _assert_refusal(events)
+            assert len(outbound) == calls
+            with connect_direct() as db:
+                rows = db.execute("""
+                    SELECT a.audit_id, a.gate_decision, a.executed_sql, a.row_count, a.db_execution_ms,
+                           a.block_reason, a.sql_hash_sha256, m.status, m.content_redacted
+                    FROM fintech_core.bi_query_audit_log a
+                    LEFT JOIN agent_core.chat_messages m ON m.audit_id=a.audit_id AND m.role='assistant'
+                        AND m.tenant_id=a.tenant_id AND m.thread_id=%s
+                    WHERE a.tenant_id=%s AND a.user_id=%s AND a.user_role=%s AND a.question_redacted=%s
+                """, (events["finish"]["thread_id"], tenant, uid, role, _DENIED)).fetchall()
+            reason = events["text-delta"]["delta"]
+            assert rows == [(uuid.UUID(events["finish"]["audit_id"]), "blocked", "", 0, 0,
+                             reason, hashlib.sha256(b"").hexdigest(), "blocked", reason)]
+            record(role, "deny_mutation_request", True, elapsed, events, required=True)
 
             wanted_code = ("unavailable", "invalid_plan", "rate_limited", "timeout")[i]
 
@@ -715,8 +827,12 @@ def test_synthetic_pilot_matrix() -> None:
             )))
 
             reset_ok = thread_id is not None and client.post(f"/api/v1/chat/threads/{thread_id}/reset-context").status_code == 200
+            before_reset_followup = len(outbound)
             events, elapsed = _turn(client, _FOLLOW_UP, thread_id)
-            record(role, "clarify_after_reset", reset_ok and "data-clarification" in events, elapsed, events)
+            assert len(outbound) == before_reset_followup
+            assert events["finish"]["provider_latency_ms"] == 0
+            assert "data-visualization" not in events and "data-provenance" not in events
+            record(role, "clarify_after_reset", reset_ok and "data-clarification" in events, elapsed, events, required=True)
             if role == "finance_analyst" and thread_id:
                 admin_name, _ = users[tenant, "admin"]
                 with _session(app, "admin", admin_name) as admin:
@@ -868,11 +984,13 @@ _REPORT_ACCESS = {
 @pytest.mark.db
 @pytest.mark.runtime
 @pytest.mark.parametrize("role", VALID_ROLES)
-def test_extended_offline_matrix(role):
+def test_extended_offline_matrix(role, caplog):
     """Exercise the HTTP stream with synthetic data even if the live pilot is enabled."""
     from app.api.auth_routes import get_settings_dep
     from app.api.chat_routes import get_llm_router
     from app.main import create_app
+
+    caplog.set_level("INFO", logger="app.agent.pipeline")
 
     tenant = uuid.uuid4()
     name = f"matrix_{tenant.hex}"
@@ -992,3 +1110,7 @@ def test_extended_offline_matrix(role):
                     assert "data-provenance" not in events
     assert checked == 72
     assert not failures, "\n".join(failures)
+    audits = [r.getMessage() for r in caplog.records if r.name == "app.agent.pipeline"
+              and r.getMessage().startswith("Planner SQL replaced")]
+    assert any("raw_ast_allowed=False" in msg and "final=sql" in msg for msg in audits)
+    assert all("SELECT" not in msg and name not in msg for msg in audits)

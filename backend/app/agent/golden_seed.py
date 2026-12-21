@@ -286,13 +286,15 @@ def retrieve_golden_examples(
             ]
 
     # Deterministic keyword fallback when DB table isn't seeded or query has sparse stopwords
-    tokens = {tok.lower() for tok in question.split() if len(tok) > 2}
+    tokens = {tok.lower().strip(".,?!") for tok in question.split() if len(tok) > 2}
+    tokens -= {"the", "for", "and", "show", "with", "last", "days", "from", "what", "this"}
     scored: list[tuple[int, GoldenSqlExample]] = []
     for ex in GOLDEN_EXAMPLES:
         if role not in ex.allowed_roles or ex.target_view not in allowed_views:
             continue
         hay = f"{ex.title} {ex.question_pattern} {ex.tags_text}".lower()
-        score = sum(1 for t in tokens if t in hay)
-        scored.append((score, ex))
+        score = len(tokens.intersection(hay.split()))
+        if score:
+            scored.append((score, ex))
     scored.sort(key=lambda item: (-item[0], item[1].slug))
     return [item[1] for item in scored[:limit]]

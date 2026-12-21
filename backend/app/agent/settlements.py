@@ -83,6 +83,30 @@ def _clarify(plan: SqlGenerationDecision, question: str, choices: tuple[str, ...
     return replace(plan, status="clarify", sql="", clarification_question=question, clarification_chips=choices)
 
 
+def executive_daily_follow_up(
+    question: str, context: dict[str, Any], role: AppRole, max_rows: int,
+) -> SqlGenerationDecision | None:
+    """Resolve explicit reuse of one unfiltered executive metric without a model round trip."""
+    if (role != "executive_viewer" or context.get("role") != role or context.get("version") != 1
+            or context.get("metric") != _METRIC or context.get("sources") != ["bi_views.v_bi_exec_kpis"]
+            or context.get("filters") != {} or not isinstance(context.get("currency"), str)
+            or not _CURRENCY.fullmatch(context["currency"].lower())):
+        return None
+    text = " ".join(re.sub(r"[,.?!()]", " ", question.lower()).split())
+    if (not re.search(r"\bsame metric and currency\b", text) or not _DAILY.search(text)
+            or _VOLUME.search(text) or _CURRENCY.search(text) or _COMPARE.search(text) or _RANK.search(text)):
+        return None
+    # The shared parser must consume the entire request and generate the SQL.
+    # Empty SQL indicates an unsupported request and must never reach execution.
+    seed = SqlGenerationDecision(
+        status="sql", sql="", clarification_question="", clarification_chips=(), reason="",
+        target_view="", metric_focus="", date_window_label="", preferred_chart_type="auto",
+        provider="local", model="settlement-calendar",
+    )
+    result = resolve_settlements(seed, question, context, role, max_rows)
+    return result if result.sql or result.status == "clarify" else None
+
+
 def resolve_settlements(
     plan: SqlGenerationDecision, question: str, context: dict[str, Any], role: AppRole, max_rows: int,
 ) -> SqlGenerationDecision:

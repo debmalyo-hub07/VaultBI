@@ -51,12 +51,18 @@ class Settings:
     app_public_origin: str = "http://localhost:3000"
     google_sign_in_client_id: str = ""
     google_sign_in_client_secret: str = ""
+    planner_parallelism: int = 2
+    planner_user_rpm: int = 4
+    planner_tenant_rpm: int = 8
+    planner_worker_rpm: int = 10
 
     @property
     def google_sign_in_enabled(self) -> bool:
         return bool(self.google_sign_in_client_id and self.google_sign_in_client_secret)
 
     def __post_init__(self) -> None:
+        if min(self.planner_parallelism, self.planner_user_rpm, self.planner_tenant_rpm, self.planner_worker_rpm) < 1:
+            raise ValueError("Planner concurrency and request budgets must be positive.")
         if self.llm_mode not in ("off", "synthetic_pilot"):
             raise ValueError("LLM_MODE must be off or synthetic_pilot.")
         if not 0 < self.llm_timeout_seconds <= 30:
@@ -120,6 +126,10 @@ def get_settings() -> Settings:
             if tenant.strip()
         ),
         llm_timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "12.0")),
+        planner_parallelism=int(os.getenv("PLANNER_PARALLELISM", "2")),
+        planner_user_rpm=int(os.getenv("PLANNER_USER_RPM", "4")),
+        planner_tenant_rpm=int(os.getenv("PLANNER_TENANT_RPM", "8")),
+        planner_worker_rpm=int(os.getenv("PLANNER_WORKER_RPM", "10")),
         groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
         groq_sql_model=os.getenv("GROQ_SQL_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b",
         groq_sql_alternate_model=os.getenv("GROQ_SQL_ALTERNATE_MODEL", "").strip(),

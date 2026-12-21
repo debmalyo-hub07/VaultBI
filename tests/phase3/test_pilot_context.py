@@ -1,6 +1,7 @@
 """Verify context and diagnostics against PostgreSQL without needing the SQL parser."""
 
 import uuid
+from types import SimpleNamespace
 from dataclasses import replace
 from datetime import datetime, timezone
 
@@ -10,6 +11,8 @@ from app.agent.health import ProviderCheck, provider_health, record_provider_che
 from app.agent.llm_router import FreeCloudLlmRouter, PlanFilter, SqlGenerationDecision
 from app.agent.memory import (
     ThreadAccessError,
+    ThreadBusy,
+    TurnLease,
     analysis_context,
     load_thread_memory,
     reset_thread_context,
@@ -52,6 +55,37 @@ def test_context_contains_only_authorized_structured_fields() -> None:
         "sources": list(views),
     }
     assert not analysis_context(decision, views, "executive_viewer")
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_worker_turn_lease_conflict_expiry_and_stale_release():
+    tenant = uuid.uuid4()
+    with connect_direct() as db:
+        apply_migrations(db)
+        owner = _seed_user(db, tenant, "finance_analyst")
+        peer = _seed_user(db, tenant, "finance_analyst")
+    user = SimpleNamespace(tenant_id=tenant, user_id=owner, role="finance_analyst")
+    actor = dict(tenant_id=tenant, user_id=owner, user_role=user.role)
+    with connect_runtime() as left, connect_runtime() as right:
+        first = TurnLease(uuid.uuid4(), None)
+        tid = load_thread_memory(left, thread_id=None, lease=first, initial_title="Synthetic", **actor).thread_id
+        second = TurnLease(uuid.uuid4(), tid)
+        with pytest.raises(ThreadBusy):
+            second.acquire(right, user)
+        with pytest.raises(ThreadBusy):
+            reset_thread_context(right, thread_id=tid, **actor)
+        with pytest.raises(ThreadAccessError):
+            second.acquire(right, SimpleNamespace(tenant_id=tenant, user_id=peer, role=user.role))
+        with actor_transaction(left, tenant, owner, user.role):
+            left.execute("UPDATE agent_core.chat_threads SET turn_until=now() - interval '1 second' WHERE thread_id=%s", (tid,))
+        second.acquire(right, user)
+        first.release(left, user)
+        with pytest.raises(ThreadAccessError):
+            first.acquire(left, user, renew=True)
+        second.acquire(right, user, renew=True)
+        second.release(right, user)
+        assert reset_thread_context(left, thread_id=tid, **actor) == 1
 
 
 @pytest.mark.db

@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from app.agent.catalog import _VIEW_DOCS
@@ -177,11 +177,13 @@ def admin_model_capabilities_endpoint(
 
 @router.post("/model/provider-check")
 async def admin_model_provider_check(
+    request: Request,
     admin_user: AuthenticatedUser = Depends(get_current_admin),
     conn: psycopg.Connection = Depends(get_db_conn),
     settings: Settings = Depends(get_settings_dep),
 ) -> dict[str, Any]:
-    router = FreeCloudLlmRouter(settings)
+    router = FreeCloudLlmRouter(settings, client=getattr(request.state, "planner_client", None),
+                               budget=getattr(request.state, "planner_budget", None), user_id=admin_user.user_id)
     tenant_id, admin_id = admin_user.tenant_id, admin_user.user_id
     if router.configured_for(tenant_id):
         check = await check_provider(router, tenant_id)

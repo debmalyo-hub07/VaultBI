@@ -1,5 +1,6 @@
 """Strict single-provider contract checked without PostgreSQL or an API key."""
 
+import asyncio
 import json
 import uuid
 from dataclasses import replace
@@ -8,10 +9,98 @@ import httpx
 import pytest
 
 from app.agent.health import check_provider
-from app.agent.llm_router import FreeCloudLlmRouter, LlmRouterError
+from app.agent.llm_router import FreeCloudLlmRouter, LlmRouterError, PlannerBudget
 from app.config import get_settings
 
 TENANT = uuid.UUID("11111111-1111-4111-8111-111111111111")
+
+
+@pytest.mark.asyncio
+async def test_queued_request_observes_cooldown_after_first_call():
+    cfg = replace(_settings(), planner_parallelism=1)
+    budget = PlannerBudget(cfg)
+    first = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def provider(request):
+        calls.append(1)
+        first.set()
+        await release.wait()
+        return httpx.Response(429, headers={"retry-after": "7.5"})
+
+    router = FreeCloudLlmRouter(cfg, transport=httpx.MockTransport(provider), budget=budget, user_id=uuid.uuid4())
+    task = asyncio.create_task(_ask(router))
+    await asyncio.wait_for(first.wait(), 2)
+    queued = asyncio.create_task(_ask(router))
+    await asyncio.sleep(0)
+    assert len(budget.waiting) == 1
+    release.set()
+    errors = await asyncio.gather(task, queued, return_exceptions=True)
+    assert all(isinstance(e, LlmRouterError) and e.code == "rate_limited" for e in errors)
+    assert len(calls) == 1 and not budget.waiting and not budget.slots.locked()
+
+
+@pytest.mark.asyncio
+async def test_planner_queue_cancel_and_scoped_limits():
+    cfg = replace(_settings(), planner_parallelism=1, planner_user_rpm=1, planner_tenant_rpm=2,
+                  planner_worker_rpm=3)
+    budget = PlannerBudget(cfg)
+    first, second, other = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+
+    async def dispatch(tenant, user):
+        async with budget.reserve(tenant, user):
+            return True
+
+    async with budget.reserve(TENANT, first):
+        queued = asyncio.create_task(dispatch(TENANT, second))
+        await asyncio.sleep(0)
+        assert not queued.done() and budget.waiting == [(TENANT, second)]
+        with pytest.raises(LlmRouterError):
+            await dispatch(TENANT, second)
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        assert not budget.waiting
+    with pytest.raises(LlmRouterError):
+        await dispatch(TENANT, first)
+    assert await dispatch(TENANT, second)
+    with pytest.raises(LlmRouterError):
+        await dispatch(TENANT, uuid.uuid4())
+    assert await dispatch(other, first)
+    with pytest.raises(LlmRouterError):
+        await dispatch(other, second)
+    assert not budget.waiting and not budget.slots.locked()
+    budget._check(TENANT, first, budget.recent[-1][0] + 61)
+    assert not budget.recent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,headers", [
+    (429, {"retry-after": "8"}), (429, {"retry-after": "bad"}),
+    (200, {"x-ratelimit-remaining-tokens": "100", "x-ratelimit-reset-tokens": "1m2.5s"}),
+])
+async def test_planner_backpressure_prevents_second_send(status, headers):
+    calls = []
+    cfg = _settings()
+    budget = PlannerBudget(cfg)
+
+    def provider(request):
+        calls.append(1)
+        response = _reply(_plan()) if status == 200 else httpx.Response(status)
+        response.headers.update(headers)
+        return response
+
+    router = FreeCloudLlmRouter(cfg, transport=httpx.MockTransport(provider), budget=budget, user_id=uuid.uuid4())
+    if status == 429:
+        with pytest.raises(LlmRouterError) as exc:
+            await _ask(router)
+        assert exc.value.code == "rate_limited"
+    else:
+        assert (await _ask(router)).status == "sql"
+    with pytest.raises(LlmRouterError) as exc:
+        await _ask(router)
+    assert exc.value.code == "rate_limited" and len(calls) == 1
 
 
 def _settings():

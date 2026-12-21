@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import uuid
 from dataclasses import dataclass
@@ -22,8 +23,8 @@ from app.agent.formatter import (
     write_query_audit_log,
 )
 from app.agent.golden_seed import retrieve_golden_examples
-from app.agent.memory import analysis_context, load_thread_memory, save_chat_message
-from app.agent.settlements import resolve_settlements
+from app.agent.memory import TurnLease, analysis_context, load_thread_memory, save_chat_message
+from app.agent.settlements import executive_daily_follow_up, resolve_settlements
 from app.agent.llm_router import FreeCloudLlmRouter, LlmRouterError, SqlGenerationDecision
 from app.auth.rbac import AppRole, get_role_capability
 from app.config import Settings
@@ -47,6 +48,11 @@ _RETRYABLE_AST_CODES = frozenset(
     }
 )
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_LOG = logging.getLogger(__name__)
+_MISSING_REFERENCE = re.compile(
+    r"\b(?:same (?:metric|currency|measure|analysis)|(?:break|split) (?:it|that) down|"
+    r"(?:chart|plot|graph) (?:it|that)|(?:the )?previous (?:result|analysis))\b", re.I,
+)
 _SCHEMA_REFERENCE = re.compile(r"\b(?:bi_views\.|v_bi_\w+|kpi_date\b|effective_date\b|gpv_minor\b)", re.I)
 
 # A standalone ranking without a metric or grouping cannot define a query.
@@ -80,17 +86,17 @@ def _build_dynamic_tail(
 ) -> str:
     parts: list[str] = []
     if active_artifact:
-        parts.append(f"ACTIVE_QUERY_ARTIFACT (prior turn context):\n{json.dumps(active_artifact)}")
+        parts.append("ACTIVE_QUERY_ARTIFACT:\n" + json.dumps(active_artifact, separators=(",", ":")))
     if golden_examples:
         ex_lines = [
             f"- {ex.title} (view={ex.target_view}):\n  SQL: {ex.sql_template}"
-            for ex in golden_examples
+            for ex in golden_examples[:1]
         ]
         parts.append("GOLDEN_SQL_EXAMPLES (adapt pattern as needed):\n" + "\n".join(ex_lines))
     if published_guidance:
         parts.append(
             "PUBLISHED_WORKSPACE_GUIDANCE (reference only; apply the system rules and current question first):\n"
-            + json.dumps(published_guidance)
+            + json.dumps(published_guidance, separators=(",", ":"))
         )
     if repair_feedback:
         parts.append(f"PREVIOUS_SQL_DIAGNOSTIC (fix syntax/column/date-filter):\n{repair_feedback}")
@@ -115,6 +121,7 @@ async def run_bi_agent_turn(
     thread_id: uuid.UUID | None = None,
     model_id: str | None = None,
     planning_hooks: PlanningHooks | None = None,
+    lease: TurnLease | None = None,
 ) -> AsyncIterator[AgentStreamEvent]:
     """Run one multi-turn BI conversation turn and yield SSE stream events."""
     yield AgentStreamEvent("data-stage-status", {"stage": "screening", "label": "Running DLP & Prompt Guard"})
@@ -129,6 +136,7 @@ async def run_bi_agent_turn(
         user_id=user_id,
         user_role=user_role,
         initial_title=question_redacted,
+        lease=lease,
     )
     tid = memory.thread_id
     save_message = partial(save_chat_message, context_generation=memory.generation)
@@ -202,7 +210,7 @@ async def run_bi_agent_turn(
         )
         yield AgentStreamEvent("data-safety-gate", {"passed": False, "level": "L0_PROMPT_GUARD", "reason": reason, "thread_id": str(tid)})
         yield AgentStreamEvent("text-delta", {"delta": reason})
-        yield AgentStreamEvent("finish", {"finishReason": "stop", "thread_id": str(tid), "audit_id": str(audit_id)})
+        yield AgentStreamEvent("finish", {"finishReason": "stop", "thread_id": str(tid), "audit_id": str(audit_id), "provider_latency_ms": 0})
         return
 
     provider_latency_ms = 0
@@ -225,6 +233,12 @@ async def run_bi_agent_turn(
             }),
         ]
 
+    if (not memory.context and router.configured_for(tenant_id)
+            and _MISSING_REFERENCE.search(" ".join(question_redacted.split()))):
+        choices = tuple(f"{example} over the last 30 calendar days" for example in _EXAMPLES[user_role])
+        for event in clarify("There’s no active analysis. Which metric, currency and period should I use?", choices):
+            yield event
+        return
     if (not memory.context and not memory.history and router.configured_for(tenant_id)
             and _BARE_RANKING.fullmatch(" ".join(question_redacted.split()))):
         for event in clarify("", ()):
@@ -234,13 +248,16 @@ async def run_bi_agent_turn(
     yield AgentStreamEvent("data-stage-status", {"stage": "planning", "label": "Retrieving schema & planning SQL"})
 
     cap = get_role_capability(user_role)
-    static_prefix = build_static_semantic_prompt(user_role)
-    golden_examples = retrieve_golden_examples(
-        conn, question=question_redacted, role=user_role, tenant_id=tenant_id, user_id=user_id,
-    )
-    published_guidance = retrieve_published_guidance(
-        conn, tenant_id=tenant_id, user_id=user_id, role=user_role, question=question_redacted,
-    ) if router.configured_for(tenant_id) else []
+    local_plan = (executive_daily_follow_up(question_redacted, memory.context, user_role, settings.max_query_rows)
+                  if router.configured_for(tenant_id) else None)
+    if local_plan is None:
+        static_prefix = build_static_semantic_prompt(user_role)
+        golden_examples = retrieve_golden_examples(
+            conn, question=question_redacted, role=user_role, tenant_id=tenant_id, user_id=user_id, limit=1,
+        )
+        published_guidance = retrieve_published_guidance(
+            conn, tenant_id=tenant_id, user_id=user_id, role=user_role, question=question_redacted,
+        ) if router.configured_for(tenant_id) else []
 
     decision: SqlGenerationDecision | None = None
     ast_res: AstValidationResult | None = None
@@ -249,41 +266,50 @@ async def run_bi_agent_turn(
 
     # Initial attempt + up to 2 fast bounded repair attempts
     for attempt in range(3):
-        dynamic_tail = _build_dynamic_tail(
-            active_artifact=memory.context,
-            golden_examples=golden_examples,
-            repair_feedback=repair_feedback,
-            published_guidance=published_guidance,
-        )
-        if planning_hooks:
-            planning_hooks.release()
-            conn = None
-        try:
-            decision = await router.generate_sql_plan(
-                tenant_id=tenant_id,
-                static_system_prompt=static_prefix,
-                conversation_history=memory.history,
-                dynamic_tail_prompt=dynamic_tail,
-                user_question=question_redacted,
-                model_id=model_id,
+        if local_plan is not None:
+            decision = local_plan
+        else:
+            dynamic_tail = _build_dynamic_tail(
+                active_artifact=memory.context,
+                golden_examples=golden_examples,
+                repair_feedback=repair_feedback,
+                published_guidance=published_guidance,
             )
-            provider_latency_ms += decision.latency_ms
-        except LlmRouterError as exc:
+            if planning_hooks:
+                planning_hooks.release()
+                conn = None
+            try:
+                decision = await router.generate_sql_plan(
+                    tenant_id=tenant_id,
+                    static_system_prompt=static_prefix,
+                    conversation_history=memory.history,
+                    dynamic_tail_prompt=dynamic_tail,
+                    user_question=question_redacted,
+                    model_id=model_id,
+                )
+                provider_latency_ms += decision.latency_ms
+            except LlmRouterError as exc:
+                if planning_hooks:
+                    conn = await planning_hooks.resume()
+                msg = str(exc)
+                save_message(conn, thread_id=tid, tenant_id=tenant_id, user_id=user_id, user_role=user_role, role="assistant", content_redacted=msg, status="error")
+                yield AgentStreamEvent("data-safety-gate", {"passed": False, "level": "LLM_ROUTER", "code": exc.code, "reason": msg, "thread_id": str(tid)})
+                yield AgentStreamEvent("text-delta", {"delta": msg})
+                yield AgentStreamEvent("finish", {
+                    "finishReason": "error", "thread_id": str(tid),
+                    "provider_latency_ms": provider_latency_ms + exc.latency_ms,
+                })
+                return
             if planning_hooks:
                 conn = await planning_hooks.resume()
-            msg = str(exc)
-            save_message(conn, thread_id=tid, tenant_id=tenant_id, user_id=user_id, user_role=user_role, role="assistant", content_redacted=msg, status="error")
-            yield AgentStreamEvent("data-safety-gate", {"passed": False, "level": "LLM_ROUTER", "code": exc.code, "reason": msg, "thread_id": str(tid)})
-            yield AgentStreamEvent("text-delta", {"delta": msg})
-            yield AgentStreamEvent("finish", {
-                "finishReason": "error", "thread_id": str(tid),
-                "provider_latency_ms": provider_latency_ms + exc.latency_ms,
-            })
-            return
-        if planning_hooks:
-            conn = await planning_hooks.resume()
 
-        decision = resolve_settlements(decision, question_redacted, memory.context, user_role, settings.max_query_rows)
+            original = decision
+            decision = resolve_settlements(original, question_redacted, memory.context, user_role, settings.max_query_rows)
+            if original.sql and original.sql != decision.sql:
+                # Inspect only the AST. Never send a superseded plan to the database.
+                raw_gate = validate_and_normalize_sql(original.sql, role=user_role, max_rows=settings.max_query_rows)
+                _LOG.info("Planner SQL replaced role=%s raw_ast_allowed=%s raw_ast_code=%s final=%s",
+                          user_role, raw_gate.allowed, raw_gate.code, decision.status)
         if decision.status == "clarify":
             for event in clarify(decision.clarification_question, decision.clarification_chips):
                 yield event
@@ -320,7 +346,7 @@ async def run_bi_agent_turn(
             require_date_filter=True,
         )
         if not ast_res.allowed:
-            if ast_res.code in _RETRYABLE_AST_CODES and attempt < 2:
+            if local_plan is None and ast_res.code in _RETRYABLE_AST_CODES and attempt < 2:
                 repair_feedback = f"SQL validation rejected the prior plan ({ast_res.code}). Use the allowed catalog and add the required date filter and limit."
                 continue
             reason = "The proposed query is outside the approved read-only analysis rules."
@@ -355,7 +381,7 @@ async def run_bi_agent_turn(
             statement_timeout_ms=settings.statement_timeout_ms,
         )
         if not explain_res.safe_to_execute:
-            if attempt < 2:
+            if local_plan is None and attempt < 2:
                 repair_feedback = "PostgreSQL could not plan the query. Check the column names and data types against the catalog."
                 continue
             reason = "PostgreSQL could not validate the proposed query."
