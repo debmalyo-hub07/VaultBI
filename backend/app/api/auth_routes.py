@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from contextlib import ExitStack
 from dataclasses import replace
-from typing import Any, Iterator
+from typing import Any, AsyncIterator, Callable
 
 import jwt
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.concurrency import contextmanager_in_threadpool
+from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, EmailStr, Field
 
 from app.auth.account_access import (
@@ -51,9 +55,62 @@ def get_otp_sender_dep(settings: Settings = Depends(get_settings_dep)) -> EmailO
     return get_email_otp_sender(settings)
 
 
-def get_db_conn() -> Iterator[psycopg.Connection]:
-    with connect_runtime() as conn:
-        yield conn
+async def checkout_runtime(
+    request: Request, scope: ExitStack, validate: Callable[[psycopg.Connection], None] | None = None,
+) -> psycopg.Connection:
+    """Wait asynchronously so database borrowers can still run their sync dependencies."""
+    pool = request.state.runtime_pool
+    slots = request.state.checkout_slots
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + pool.timeout
+    try:
+        async with asyncio.timeout_at(deadline):
+            await slots.acquire()
+    except TimeoutError as exc:
+        raise PoolTimeout("Runtime checkout timed out") from exc
+
+    def checkout():
+        with ExitStack() as lease:
+            conn = lease.enter_context(connect_runtime(pool, timeout=max(.001, deadline - loop.time())))
+            if validate is not None:
+                validate(conn)
+            return conn, lease.pop_all()
+
+    def release_late(result):
+        try:
+            if not result.cancelled() and result.exception() is None:
+                result.result()[1].close()
+        finally:
+            slots.release()
+
+    try:
+        pending = loop.run_in_executor(None, checkout)
+    except BaseException:
+        slots.release()
+        raise
+    try:
+        conn, lease = await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        # A disconnect cannot stop an in-flight synchronous checkout.
+        pending.add_done_callback(release_late)
+        raise
+    except BaseException:
+        slots.release()
+        raise
+    scope.callback(loop.call_soon_threadsafe, slots.release)
+    scope.enter_context(lease)
+    return conn
+
+
+async def get_db_conn(request: Request) -> AsyncIterator[psycopg.Connection]:
+    pool = getattr(request.state, "runtime_pool", None)
+    if pool is None:
+        async with contextmanager_in_threadpool(connect_runtime()) as conn:
+            yield conn
+        return
+    async with contextmanager_in_threadpool(ExitStack()) as scope:
+        request.state.db_scope = scope
+        yield await checkout_runtime(request, scope)
 
 
 def _cookie_names(portal: str) -> tuple[str, str, str]:

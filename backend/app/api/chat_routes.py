@@ -6,12 +6,13 @@ import asyncio
 import hashlib
 import json
 import uuid
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Any, AsyncIterator, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
+from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, Field
 
 from app.agent.formatter import (
@@ -25,9 +26,10 @@ from app.agent.formatter import (
 from app.agent.llm_router import FreeCloudLlmRouter
 from app.agent.memory import ThreadAccessError, readable_context, reset_thread_context, save_chat_message
 from app.agent.overview import build_overview_payload
-from app.agent.pipeline import AgentStreamEvent, run_bi_agent_turn
+from app.agent.pipeline import AgentStreamEvent, PlanningHooks, run_bi_agent_turn
 from app.api.auth_routes import (
     AuthenticatedUser,
+    checkout_runtime,
     get_current_chat_actor,
     get_db_conn,
     get_governance_reviewer,
@@ -54,9 +56,9 @@ class HitlDecisionRequest(BaseModel):
     reason: str = Field(default="", max_length=500)
 
 
-def get_llm_router(settings: Settings = Depends(get_settings_dep)) -> FreeCloudLlmRouter:
+def get_llm_router(request: Request, settings: Settings = Depends(get_settings_dep)) -> FreeCloudLlmRouter:
     """Dependency factory so tests can cleanly override the LLM router."""
-    return FreeCloudLlmRouter(settings)
+    return FreeCloudLlmRouter(settings, client=getattr(request.state, "planner_client", None))
 
 
 def _format_sse_frame(payload: dict[str, Any]) -> str:
@@ -74,9 +76,30 @@ def list_chat_models(
     return {"models": llm_router.models_for(user.tenant_id)}
 
 
+async def reserve_chat_turn(
+    payload: ChatStreamRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(get_current_chat_actor),
+) -> AsyncIterator[ChatStreamRequest]:
+    """Keep overlapping turns from overwriting the same conversation on this worker."""
+    active = getattr(request.state, "active_chat_turns", None)
+    if payload.thread_id is None or active is None:
+        yield payload
+        return
+    key = (user.tenant_id, user.user_id, user.role, payload.thread_id)
+    if key in active:
+        raise HTTPException(status_code=409, detail="A reply is in progress. Retry after it finishes.")
+    active.add(key)
+    try:
+        yield payload
+    finally:
+        active.discard(key)
+
+
 @router.post("/stream")
 async def stream_bi_chat(
-    payload: ChatStreamRequest,
+    request: Request,
+    payload: ChatStreamRequest = Depends(reserve_chat_turn),
     user: AuthenticatedUser = Depends(get_current_chat_actor),
     conn: Any = Depends(get_db_conn),
     settings: Settings = Depends(get_settings_dep),
@@ -91,10 +114,22 @@ async def stream_bi_chat(
     msg_id = f"msg_{uuid.uuid4().hex}"
     text_id = f"txt_{uuid.uuid4().hex}"
     queue: asyncio.Queue[AgentStreamEvent | None] = asyncio.Queue()
+    scope = getattr(request.state, "db_scope", None)
+
+    def _validate(fresh):
+        try:
+            actor = get_current_chat_actor(request, fresh, settings)
+        except HTTPException as exc:
+            raise ActorPermissionChanged("Your session changed. Sign in again.") from exc
+        if (actor.user_id, actor.tenant_id, actor.role) != (user.user_id, user.tenant_id, user.role):
+            raise ActorPermissionChanged("Your access changed. Reload the workspace.")
+
+    async def _resume():
+        return await checkout_runtime(request, scope, _validate)
 
     async def _produce() -> None:
         try:
-            async for event in run_bi_agent_turn(
+            events = run_bi_agent_turn(
                 conn,
                 settings=settings,
                 router=llm_router,
@@ -104,8 +139,15 @@ async def stream_bi_chat(
                 question=payload.question,
                 thread_id=payload.thread_id,
                 model_id=payload.model_id,
-            ):
-                await queue.put(event)
+                planning_hooks=PlanningHooks(scope.close, _resume) if scope is not None else None,
+            )
+            with scope if scope is not None else nullcontext():
+                async for event in events:
+                    await queue.put(event)
+                    # An unbounded queue does not yield when a stage is ready.
+                    # Let the stream flush progress between synchronous DB phases.
+                    if event.event_type == "data-stage-status":
+                        await asyncio.sleep(0)
         except (ActorPermissionChanged, ThreadAccessError) as exc:
             await queue.put(
                 AgentStreamEvent(
@@ -115,6 +157,8 @@ async def stream_bi_chat(
             )
             await queue.put(AgentStreamEvent("text-delta", {"delta": str(exc)}))
             await queue.put(AgentStreamEvent("finish", {"finishReason": "error"}))
+        except PoolTimeout:
+            await queue.put(AgentStreamEvent("error", {"errorText": "The database is busy. Please retry shortly."}))
         except Exception:
             await queue.put(AgentStreamEvent("error", {"errorText": "The analysis failed. Try again."}))
         finally:

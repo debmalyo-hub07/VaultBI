@@ -17,6 +17,10 @@ _WINDOW = re.compile(
     r"|(?P<which>this|current|previous|last) (?:calendar )?(?P<unit>week|month|quarter|year)"
     r"|(?:from |between )?(?P<start>\d{4}-\d{2}-\d{2}) (?:to|through|and) (?P<end>\d{4}-\d{2}-\d{2}))\b"
 )
+_LEADING_END = re.compile(
+    r"\b(through yesterday|excluding today|including today) (?:for |over )?(?:the )?"
+    r"((?:last|past|previous) [0-9]{1,4}\s*(?:calendar )?d(?:ays?)?)\b"
+)
 _COMPARE = re.compile(r"\b(?:vs|versus|compared (?:to|with)|against) (?:the )?(?:previous|prior) period\b")
 _RANK = re.compile(r"\btop ([1-9]\d{0,3}) (merchants|merchant tiers) by\b")
 
@@ -61,6 +65,11 @@ _VOLUME = re.compile(
 )
 _FOLLOW_UP = re.compile(r"\b(?:same metric(?: and currency)?|same currency|what about|how about|that|it)\b")
 _DAILY = re.compile(r"\b(?:daily|each day|by day|per day|day by day|line chart|trend|break down by day)\b")
+_DATE_ALIAS_REQUEST = re.compile(
+    r"\b(?:should|can|may) (?:we|i) use kpi_date"
+    r"(?: as (?:the )?(?:reporting )?date(?: column)?| instead of effective_date)?"
+    r"(?: for (?:the )?daily (?:totals|chart))?\?$"
+)
 _CURRENCY = re.compile(r"\b(?:usd|eur|gbp|jpy|kwd|inr|cad|aud|chf|sgd|hkd|cny|krw|bhd|omr|jod|tnd|vnd|clp)\b")
 # Anything left (such as a merchant, comparison or extra metric) needs the full planner.
 _FILLER = re.compile(
@@ -78,14 +87,30 @@ def resolve_settlements(
     plan: SqlGenerationDecision, question: str, context: dict[str, Any], role: AppRole, max_rows: int,
 ) -> SqlGenerationDecision:
     """Use a fixed query only for an unambiguous, unfiltered settlement request."""
-    if plan.status != "sql":
+    # Only resolve the known executive reporting-date alias. Never execute
+    # provider text or infer a new metric, currency or source from a clarification.
+    alias_question = plan.status == "clarify"
+    if alias_question:
+        prompt = " ".join(plan.clarification_question.lower().replace("`", "").split())
+        if (role != "executive_viewer" or plan.sql or plan.filters
+                or plan.target_view not in ("", "bi_views.v_bi_exec_kpis")
+                or not re.search(r"\beffective_date\b", prompt)
+                or not _DATE_ALIAS_REQUEST.search(prompt)
+                or prompt.count("?") != 1):
+            return plan
+    elif plan.status != "sql":
         return plan
     text = " ".join(re.sub(r"[,.?!()]", " ", question.lower()).split())
+    text = _LEADING_END.sub(r"\2 \1", text)
+    text = re.sub(r"\bbreak (it|that) down by day\b", r"\1 by day", text)
     metric_text = " ".join(_CURRENCY.sub("", text).split())
     if _VOLUME.search(metric_text) and re.search(r"\b(?:fiscal|financial) (?:year|quarter)\b", text):
         return _clarify(plan, "What are the fiscal start and end dates? Use YYYY-MM-DD through YYYY-MM-DD.",
                         ("Previous calendar quarter", "Previous calendar year"))
     windows = list(_WINDOW.finditer(text))
+    if ("including today" in text and ("excluding today" in text or "through yesterday" in text)
+            and (_VOLUME.search(metric_text) or _FOLLOW_UP.search(text))):
+        return _clarify(plan, "When should the reporting period end?", ("Include today", "Through yesterday"))
     if len(windows) != 1:
         return plan
     window = windows[0]
@@ -99,10 +124,18 @@ def resolve_settlements(
     currencies = set(_CURRENCY.findall(rest))
     rest = " ".join(_CURRENCY.sub(" ", rest).split())
     if len(currencies) > 1:
-        rest = rest.removeprefix("compare ").replace("settled and ", "settled ")
+        rest = re.sub(r"\bsettled (?:and )+", "settled ", rest.removeprefix("compare "))
     direct = _VOLUME.search(rest)
     follow_up = _FOLLOW_UP.search(rest)
     daily = bool(_DAILY.search(rest))
+    if alias_question and (
+        not daily or direct or currencies or compare or ranking
+        or not re.search(r"\bsame metric and currency\b", rest)
+        or not re.search(r"\beffective_date\b", rest)
+        or not isinstance(context.get("currency"), str) or not context["currency"]
+        or (plan.currency and plan.currency.upper() != context["currency"].upper())
+    ):
+        return plan
     for pattern in (_VOLUME, _FOLLOW_UP, _DAILY):
         rest = pattern.sub(" ", rest)
     if _FILLER.sub("", rest).strip():
@@ -177,6 +210,8 @@ def resolve_settlements(
         f"SELECT {dimension_column}currency, {metrics}, MAX(minor_unit_exponent) AS minor_unit_exponent "
         f"FROM {view} WHERE {' AND '.join(predicates)} GROUP BY {group} ORDER BY {order} LIMIT {limit}"
     )
+    if alias_question:
+        plan = replace(plan, status="sql", clarification_question="", clarification_chips=(), reason="")
     return replace(
         plan, sql=sql, target_view=view, metric_focus=_METRIC if not ranking else f"Top {limit} {ranking[2]} by GPV",
         date_window_label=label,

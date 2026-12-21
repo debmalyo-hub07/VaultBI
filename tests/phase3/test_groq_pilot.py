@@ -66,6 +66,29 @@ async def test_synthetic_opt_in_and_context_screening_prevent_outbound_requests(
 
 
 @pytest.mark.asyncio
+async def test_shared_planner_client_is_request_scoped_for_auth_and_cookies():
+    calls = []
+
+    def provider(request):
+        assert "cookie" not in request.headers
+        calls.append(request.headers["authorization"])
+        response = _reply(_plan())
+        response.headers["set-cookie"] = "previous=synthetic; Path=/"
+        return response
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        for key in ("first", "second"):
+            router = FreeCloudLlmRouter(replace(_settings(), groq_api_key=key), client=client)
+            assert (await _ask(router)).status == "sql"
+            assert not client.is_closed
+        with pytest.raises(LlmRouterError) as denied:
+            await _ask(router, tenant=uuid.uuid4())
+        assert denied.value.code == "not_configured"
+    assert calls == ["Bearer first", "Bearer second"]
+    assert client.is_closed
+
+
+@pytest.mark.asyncio
 async def test_one_strict_planning_request_and_local_redaction() -> None:
     calls = []
 

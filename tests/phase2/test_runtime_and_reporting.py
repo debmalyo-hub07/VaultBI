@@ -13,7 +13,7 @@ from app.agent.golden_seed import seed_golden_examples
 from app.agent.overview import build_overview_payload
 from app.auth.bootstrap import upsert_verified_user
 from app.auth.rbac import ROLE_CAPABILITIES
-from app.db.connection import ActorPermissionChanged, actor_transaction, connect_direct, connect_runtime
+from app.db.connection import ActorPermissionChanged, actor_transaction, connect_direct, connect_runtime, runtime_pool
 from app.db.migrate import apply_migrations
 from app.db.query import execute_readonly_sql
 from app.ingestion.verified_importer import run_reference_ingestion, seed_synthetic_acquiring_ledger
@@ -25,6 +25,28 @@ def test_runtime_rejects_the_migration_login(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("DATABASE_URL_RUNTIME", os.environ["DATABASE_URL_DIRECT"])
     with pytest.raises(RuntimeError, match="missing its runtime role or has owner privileges"), connect_runtime():
         pytest.fail("The migration account must never be usable as the API login")
+    with runtime_pool(os.environ["DATABASE_URL_RUNTIME"]) as pool:
+        with pytest.raises(RuntimeError, match="missing its runtime role or has owner privileges"), connect_runtime(pool):
+            pytest.fail("Pooling must not bypass runtime privilege checks")
+
+
+def test_runtime_pool_clears_session_state_and_rolls_back():
+    with runtime_pool(os.environ["DATABASE_URL_RUNTIME"]) as pool:
+        pool.resize(0, 1)
+        with connect_runtime(pool) as conn:
+            pid = conn.info.backend_pid
+            conn.execute("SELECT set_config('app.tenant_id', %s, false)", (str(uuid.uuid4()),))
+            conn.execute("CREATE TEMP TABLE pool_probe (id integer)")
+        with pytest.raises(ValueError, match="rollback"), connect_runtime(pool) as conn:
+            assert conn.info.backend_pid == pid
+            assert not conn.execute("SELECT current_setting('app.tenant_id', true)").fetchone()[0]
+            assert conn.execute("SELECT to_regclass('pg_temp.pool_probe')").fetchone()[0] is None
+            conn.execute("SELECT set_config('app.user_role', 'admin', true)")
+            raise ValueError("rollback")
+        with connect_runtime(pool) as conn:
+            assert conn.info.backend_pid == pid
+            assert not conn.execute("SELECT current_setting('app.user_role', true)").fetchone()[0]
+    assert pool.closed
 
 
 def test_runtime_actor_boundaries_and_immutable_snapshot() -> None:

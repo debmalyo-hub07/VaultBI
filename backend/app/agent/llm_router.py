@@ -8,6 +8,7 @@ import logging
 import re
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Literal
 
@@ -161,7 +162,11 @@ def build_cached_messages(
 class FreeCloudLlmRouter:
     """Make one Groq planning call for an explicitly enabled synthetic tenant."""
 
-    def __init__(self, settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(self, settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None,
+                 client: httpx.AsyncClient | None = None) -> None:
+        if transport is not None and client is not None:
+            raise ValueError("Choose either a transport or an existing planner client")
+        self._client = client
         self.settings = settings
         self.transport = transport
 
@@ -223,14 +228,18 @@ class FreeCloudLlmRouter:
 
         try:
             async with asyncio.timeout(self.settings.llm_timeout_seconds):
-                async with httpx.AsyncClient(
-                    timeout=self.settings.llm_timeout_seconds, transport=self.transport,
-                ) as client:
-                    response = await client.post(
-                        GROQ_CHAT_URL,
+                manager = nullcontext(self._client) if self._client is not None else httpx.AsyncClient(
+                    transport=self.transport,
+                )
+                async with manager as client:
+                    request = client.build_request(
+                        "POST", GROQ_CHAT_URL, timeout=self.settings.llm_timeout_seconds,
                         headers={"Authorization": f"Bearer {self.settings.groq_api_key}"},
                         json=payload,
                     )
+                    # A worker may serve different tenants. Never forward a prior response cookie.
+                    request.headers.pop("cookie", None)
+                    response = await client.send(request, follow_redirects=False)
         except (TimeoutError, httpx.TimeoutException):
             raise failure("timeout") from None
         except httpx.HTTPError:

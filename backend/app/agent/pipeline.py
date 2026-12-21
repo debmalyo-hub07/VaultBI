@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 from app.agent.catalog import build_static_semantic_prompt
 from app.agent.coaching import retrieve_published_guidance
@@ -47,6 +47,7 @@ _RETRYABLE_AST_CODES = frozenset(
     }
 )
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_SCHEMA_REFERENCE = re.compile(r"\b(?:bi_views\.|v_bi_\w+|kpi_date\b|effective_date\b|gpv_minor\b)", re.I)
 
 # A standalone ranking without a metric or grouping cannot define a query.
 _BARE_RANKING = re.compile(
@@ -96,6 +97,12 @@ def _build_dynamic_tail(
     return "\n\n".join(parts)
 
 
+@dataclass(frozen=True)
+class PlanningHooks:
+    release: Callable[[], None]
+    resume: Callable[[], Awaitable[Any]]
+
+
 async def run_bi_agent_turn(
     conn: Any,
     *,
@@ -107,6 +114,7 @@ async def run_bi_agent_turn(
     question: str,
     thread_id: uuid.UUID | None = None,
     model_id: str | None = None,
+    planning_hooks: PlanningHooks | None = None,
 ) -> AsyncIterator[AgentStreamEvent]:
     """Run one multi-turn BI conversation turn and yield SSE stream events."""
     yield AgentStreamEvent("data-stage-status", {"stage": "screening", "label": "Running DLP & Prompt Guard"})
@@ -200,7 +208,8 @@ async def run_bi_agent_turn(
     provider_latency_ms = 0
 
     def clarify(prompt: str, choices: tuple[str, ...]) -> list[AgentStreamEvent]:
-        if not prompt or len(choices) < 2:
+        if (not prompt or len(choices) < 2
+                or any(_SCHEMA_REFERENCE.search(value) for value in (prompt, *choices))):
             prompt = "Which metric, grouping and date range should I use? Choose an example or enter your own."
             choices = tuple(f"{example} over the last 30 calendar days" for example in _EXAMPLES[user_role])
         artifact = {"clarification_chips": list(choices), "question": prompt, "thread_id": str(tid)}
@@ -246,6 +255,9 @@ async def run_bi_agent_turn(
             repair_feedback=repair_feedback,
             published_guidance=published_guidance,
         )
+        if planning_hooks:
+            planning_hooks.release()
+            conn = None
         try:
             decision = await router.generate_sql_plan(
                 tenant_id=tenant_id,
@@ -257,6 +269,8 @@ async def run_bi_agent_turn(
             )
             provider_latency_ms += decision.latency_ms
         except LlmRouterError as exc:
+            if planning_hooks:
+                conn = await planning_hooks.resume()
             msg = str(exc)
             save_message(conn, thread_id=tid, tenant_id=tenant_id, user_id=user_id, user_role=user_role, role="assistant", content_redacted=msg, status="error")
             yield AgentStreamEvent("data-safety-gate", {"passed": False, "level": "LLM_ROUTER", "code": exc.code, "reason": msg, "thread_id": str(tid)})
@@ -266,6 +280,8 @@ async def run_bi_agent_turn(
                 "provider_latency_ms": provider_latency_ms + exc.latency_ms,
             })
             return
+        if planning_hooks:
+            conn = await planning_hooks.resume()
 
         decision = resolve_settlements(decision, question_redacted, memory.context, user_role, settings.max_query_rows)
         if decision.status == "clarify":

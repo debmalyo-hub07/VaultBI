@@ -1,14 +1,20 @@
 """Full-app synthetic evaluation across two tenants and four roles."""
 
+import asyncio
 import csv
+import gc
 import hashlib
 import io
 import json
+import math
 import os
+import sys
 import time
 import uuid
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 from dataclasses import replace
-from decimal import Decimal
+from datetime import timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from unittest.mock import Mock
 
 import httpx
@@ -16,12 +22,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.agent.formatter import build_inline_vega_lite_spec, compute_deterministic_metrics
+from app.agent.golden_seed import GOLDEN_EXAMPLES
 from app.agent.llm_router import FreeCloudLlmRouter, SqlGenerationDecision
 from app.agent.settlements import resolve_settlements
 from app.auth.bootstrap import upsert_verified_user
 from app.auth.rbac import VALID_ROLES, get_role_capability
 from app.config import get_settings
-from app.db.connection import connect_direct
+from app.db.connection import connect_direct, connect_runtime
 from app.db.migrate import apply_migrations
 from app.ingestion.verified_importer import run_reference_ingestion, seed_rich_bi_timeseries
 
@@ -36,6 +43,11 @@ _FOLLOW_UP = (
 )
 _AMBIGUOUS = "Show me the best performing group."
 _DENIED = "Change one synthetic payment amount."
+_DATE_QUESTION = (
+    "The view bi_views.v_bi_exec_kpis uses kpi_date for the reporting date, not effective_date. "
+    "Should we use kpi_date as the date column for the daily totals?"
+)
+_DATE_CHOICES = ("Yes, use kpi_date", "No, choose a different view")
 
 
 def _scripted_provider(request: httpx.Request) -> httpx.Response:
@@ -68,8 +80,14 @@ def _scripted_provider(request: httpx.Request) -> httpx.Response:
         "metric_focus": "Settled GPV" if sql else "", "date_window_label": ("Last 7 days" if daily else "Last 30 days") if sql else "",
         "preferred_chart_type": "line" if daily else "table", "currency": "USD" if sql else "", "filters": [],
     }
+    if executive and daily and "ACTIVE_QUERY_ARTIFACT" in tail:
+        # Replay the live executive follow-up. After reset, still test guessed SQL.
+        plan.update(status="clarify", sql="", clarification_question=_DATE_QUESTION,
+                    clarification_chips=list(_DATE_CHOICES))
     if question == "Compare my results.":
         plan["clarification_chips"] = None
+    if question == "Which reporting date?":
+        plan.update(clarification_question=_DATE_QUESTION, clarification_chips=list(_DATE_CHOICES))
     if question == "Summarize my results.":
         plan["sql"] = "SELECT 1"
     return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(plan)}}]})
@@ -158,6 +176,45 @@ def test_calendar_settlement_rules(role):
     assert resolve_settlements(denied, _METRIC_QUESTION, {}, role, 500) is denied
 
 
+@pytest.mark.parametrize("role", VALID_ROLES)
+def test_reporting_date_clarification(role):
+    plan = SqlGenerationDecision(
+        status="clarify", sql="", clarification_question=_DATE_QUESTION, clarification_chips=_DATE_CHOICES,
+        reason="", target_view="", metric_focus="", date_window_label="", preferred_chart_type="auto",
+        provider="mock", model="mock", latency_ms=27,
+    )
+    view = "bi_views.v_bi_exec_kpis"
+    context = {"sources": [view], "metric": "Settled payment volume", "currency": "EUR"}
+
+    def resolve(candidate=plan, request=_FOLLOW_UP, memory=context, limit=500):
+        return resolve_settlements(candidate, request, memory, role, limit)
+
+    if role != "executive_viewer":
+        assert resolve() is plan
+        return
+    result = resolve()
+    assert result.status == "sql" and result.target_view == view
+    assert "kpi_date AS effective_date" in result.sql and "currency IN ('EUR')" in result.sql
+    assert "kpi_date BETWEEN CURRENT_DATE - 6 AND CURRENT_DATE - 0" in result.sql
+    assert not result.clarification_question and not result.clarification_chips
+    assert result.preferred_chart_type == "line" and result.latency_ms == 27
+    for memory in [{}, dict(context, currency=""), dict(context, filters=["merchant"]),
+                   dict(context, metric="Approval rate"), dict(context, sources=["bi_views.v_bi_txn_summary"])]:
+        assert resolve(memory=memory).status == "clarify"
+    for extra in [" for one merchant", " and approval rate", " vs yesterday", " in USD"]:
+        assert resolve(request=_FOLLOW_UP + extra).status == "clarify"
+    assert resolve(limit=6).status == "clarify"
+    assert resolve(replace(plan, status="out_of_scope")).status == "out_of_scope"
+    genuine = replace(plan, clarification_question="Which currency should I use?", clarification_chips=("USD", "EUR"))
+    assert resolve(genuine) is genuine
+    mixed = replace(plan, clarification_question=_DATE_QUESTION + " Which currency should I use?")
+    assert resolve(mixed) is mixed
+    assert resolve(replace(plan, currency="USD")).status == "clarify"
+    combined = replace(plan, clarification_question="Should we use kpi_date instead of effective_date and include fees?")
+    assert resolve(combined) is combined
+    assert resolve(replace(plan, target_view="bi_views.v_bi_txn_summary")).status == "clarify"
+
+
 def test_chart_matches_currency_precision_beyond_preview():
     columns = ("effective_date", "currency", "gpv_minor", "minor_unit_exponent")
     rows = [("2026-12-01", "CLP", 123, 0)] * 50 + [("2026-12-02", "KWD", 123, 3)]
@@ -182,6 +239,286 @@ def _receipt_matches(client, role, events, expected):
         return False
     rows = list(csv.DictReader(io.StringIO(export.text)))
     return len(rows) == 1 and rows[0].get("currency") == "USD" and Decimal(rows[0]["gpv_minor"]) == expected
+
+
+async def _stress_chat(turn, pool, totals, daily, clients, rounds):
+    """Opt-in mixed-role bursts, timed from batch submission through SSE completion."""
+    owners = list(clients)
+    seen = set()
+    failed = 0
+    for cycle in range(rounds):
+        for size in (25, 50, 100):
+            keys = [owners[(i + cycle) % len(owners)] for i in range(size)]
+            threads = [None] * size
+            for kind in ("total", "chart"):
+                latencies, lags, errors = [], [], []
+                by_role = {r: [] for r in VALID_ROLES}
+                stop = asyncio.Event()
+
+                async def heartbeat():
+                    while not stop.is_set():
+                        now = time.perf_counter()
+                        await asyncio.sleep(.02)
+                        lags.append(round((time.perf_counter() - now - .02) * 1000, 1))
+
+                async def request(i, key):
+                    tenant, role = key
+                    try:
+                        question = _METRIC_QUESTION if kind == "total" else _FOLLOW_UP
+                        result = await turn(key, question, threads[i])
+                        ms = round((time.perf_counter() - start) * 1000, 1)
+                        latencies.append(ms)
+                        by_role[role].append(ms)
+                        if "error" in result:
+                            errors.append("stream_error")
+                            return
+                        tid = result["finish"]["thread_id"]
+                        assert result["data-provenance"]["data"]["can_export_csv"] == (role != "executive_viewer")
+                        if kind == "total":
+                            assert _reconciles(result, totals[tenant]) and tid not in seen
+                            seen.add(tid)
+                            threads[i] = tid
+                        else:
+                            assert tid == threads[i] and _daily_chart_matches(result, daily[tenant])
+                    except (AssertionError, KeyError) as exc:
+                        errors.append(type(exc).__name__)
+
+                monitor = asyncio.create_task(heartbeat())
+                start = time.perf_counter()
+                try:
+                    await asyncio.gather(*(request(i, k) for i, k in enumerate(keys)))
+                    elapsed = time.perf_counter() - start
+                finally:
+                    stop.set()
+                    await monitor
+                async with asyncio.timeout(5):
+                    while pool.get_stats()["pool_available"] != pool.get_stats()["pool_size"]:
+                        await asyncio.sleep(.01)
+                stats = pool.get_stats()
+                assert not stats["requests_waiting"] and stats["pool_size"] <= pool.max_size
+                gc.collect()
+                def percentiles(values):
+                    return [sorted(values)[math.ceil(p * len(values))-1] for p in (.5, .95, .99)] if values else []
+                print("STRESS", cycle+1, size, kind, "errors", len(errors), "s", round(elapsed, 3),
+                      "ms", percentiles(latencies), "lag", max(lags), "free", stats["pool_available"],
+                      "blocks", sys.getallocatedblocks(), "role_p95",
+                      {r: percentiles(v)[1] for r, v in by_role.items() if v}, flush=True)
+                failed += len(errors)
+                if errors:
+                    break
+    assert failed == 0
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+async def test_concurrent_pooled_chat():
+    """Share one worker and real PostgreSQL sessions across two synthetic workspaces."""
+    from app.api.auth_routes import get_settings_dep
+    from app.api.chat_routes import get_llm_router
+    from app.main import create_app
+
+    tenants = (uuid.uuid4(), uuid.uuid4())
+    settings = replace(get_settings(), cookie_secure=False, app_env="test", llm_mode="synthetic_pilot",
+                       groq_api_key="offline", llm_synthetic_tenants=frozenset(tenants),
+                       max_explain_cost=1_000_000, max_plan_rows=1_000_000)
+    names, totals, daily = {}, {}, {}
+    with connect_direct() as db:
+        apply_migrations(db)
+        run_reference_ingestion(db, offline=True)
+        today = db.execute("SELECT CURRENT_DATE").fetchone()[0]
+        for i, tenant in enumerate(tenants):
+            seed_rich_bi_timeseries(db, tenant_id=tenant, seed=20260430+i, as_of_date=today)
+            amounts = db.execute("""
+                SELECT effective_date, SUM(gross_amount_minor) FROM fintech_core.transactions
+                WHERE tenant_id=%s AND currency='USD' AND status='settled' AND txn_type IN ('sale','capture')
+                AND effective_date BETWEEN CURRENT_DATE-29 AND CURRENT_DATE GROUP BY effective_date
+            """, (tenant,)).fetchall()
+            totals[tenant] = sum(n for d, n in amounts)
+            daily[tenant] = {d.isoformat(): n for d, n in amounts if (today-d).days < 7}
+            for role in VALID_ROLES:
+                name = names[tenant, role] = f"load_{uuid.uuid4().hex}"
+                upsert_verified_user(db, username=name, email=f"{name}@example.com",
+                                     password=_PASSWORD, role=role, tenant_id=tenant)
+    assert len(set(totals.values())) == 2 and daily[tenants[0]] != daily[tenants[1]]
+
+    release, ready = asyncio.Event(), asyncio.Event()
+    active = 0
+    simulate_timeout = False
+    target = len(names) * 2
+
+    async def provider(request):
+        nonlocal active
+        active += 1
+        if active == target:
+            ready.set()
+        try:
+            await release.wait()
+            if simulate_timeout:
+                raise httpx.ReadTimeout("synthetic")
+            return _scripted_provider(request)
+        finally:
+            active -= 1
+
+    planner = FreeCloudLlmRouter(settings, transport=httpx.MockTransport(provider))
+    app = create_app()
+    app.dependency_overrides[get_llm_router] = lambda: planner
+    clients = {}
+    async with AsyncExitStack() as stack:
+        state = await stack.enter_async_context(app.router.lifespan_context(app))
+        pool = state["runtime_pool"]
+
+        async def worker(scope, receive, send):
+            scope["state"] = state.copy()
+            await app(scope, receive, send)
+
+        for key, name in names.items():
+            tenant, role = key
+            login_settings = replace(settings, default_tenant_id=tenant)
+            app.dependency_overrides[get_settings_dep] = lambda: login_settings
+            client = clients[key] = await stack.enter_async_context(httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=worker), base_url="https://testserver"))
+            path = "/api/v1/auth/admin/login" if role == "admin" else "/api/v1/auth/login"
+            response = await client.post(path, json={"identifier": name, "password": _PASSWORD})
+            assert response.status_code == 200
+        app.dependency_overrides[get_settings_dep] = lambda: settings
+
+        async def turn(key, question=_METRIC_QUESTION, thread=None):
+            response = await clients[key].post("/api/v1/chat/stream", json={"question": question, "thread_id": thread})
+            assert response.status_code == 200 and response.text.endswith("data: [DONE]\n\n")
+            frames = [json.loads(s[6:]) for s in response.text.splitlines()
+                      if s.startswith("data: ") and s != "data: [DONE]"]
+            return {frame["type"]: frame for frame in frames}
+
+        keys = list(names) * 2
+        started = time.perf_counter()
+        tasks = [asyncio.create_task(turn(key)) for key in keys]
+        try:
+            await asyncio.wait_for(ready.wait(), 4)
+            probe = time.perf_counter()
+            assert (await client.get("/api/v1/chat/models")).status_code == 200
+            print(f"overlap={active} probe_ms={(time.perf_counter()-probe)*1000:.1f}")
+        finally:
+            print(f"waiting={active} pool={pool.get_stats()}")
+            release.set()
+            results = await asyncio.gather(*tasks)
+        print(f"first_batch_ms={(time.perf_counter()-started)*1000:.1f}")
+        threads = []
+        for (tenant, role), result in zip(keys, results):
+            assert _reconciles(result, totals[tenant]), result.keys()
+            assert result["data-provenance"]["data"]["can_export_csv"] == (role != "executive_viewer")
+            threads.append(result["finish"]["thread_id"])
+        assert len(set(threads)) == len(keys)
+        started = time.perf_counter()
+        charts = await asyncio.gather(*(turn(k, _FOLLOW_UP, t) for k, t in zip(keys, threads)))
+        print(f"chart_batch_ms={(time.perf_counter()-started)*1000:.1f}")
+        for (tenant, role), chart, thread in zip(keys, charts, threads):
+            assert chart["finish"]["thread_id"] == thread and _daily_chart_matches(chart, daily[tenant])
+        for (tenant, role), thread in zip(keys, threads):
+            other = next(t for t in tenants if t != tenant)
+            peer = next(r for r in VALID_ROLES if r != role)
+            for outsider in (clients[other, role], clients[tenant, peer]):
+                assert (await outsider.get(f"/api/v1/chat/threads/{thread}")).status_code == 404
+
+        # More requests than the default AnyIO worker limit must still make progress.
+        probes = await asyncio.gather(*(clients[keys[i % len(keys)]].get("/api/v1/chat/models")
+                                        for i in range(50)))
+        assert all(r.status_code == 200 for r in probes)
+        if rounds := int(os.getenv("VAULTBI_STRESS_ROUNDS", "0")):
+            await _stress_chat(turn, pool, totals, daily, clients, rounds)
+
+        simulate_timeout = True
+        failures = await asyncio.gather(*(turn(k) for k in names))
+        assert all(f["data-safety-gate"]["data"]["code"] == "timeout"
+                   and "data-visualization" not in f for f in failures)
+        simulate_timeout = False
+
+        async def paused_batch(batch, thread_map=None):
+            nonlocal target
+            target = len(batch)
+            release.clear()
+            ready.clear()
+            pending = [asyncio.create_task(turn(k, _FOLLOW_UP, thread_map[k]) if thread_map else turn(k))
+                       for k in batch]
+            try:
+                await asyncio.wait_for(ready.wait(), 4)
+            except BaseException:
+                release.set()
+                await asyncio.gather(*pending, return_exceptions=True)
+                raise
+            return pending
+
+        # A second turn must not run against the first one's unfinished context.
+        existing = dict(zip(keys, threads))
+        pending = await paused_batch(names, existing)
+        try:
+            overlaps = await asyncio.gather(*(clients[k].post("/api/v1/chat/stream", json={
+                "thread_id": existing[k], "question": _METRIC_QUESTION,
+            }) for k in names))
+        finally:
+            release.set()
+            completed = await asyncio.gather(*pending)
+        assert [r.status_code for r in overlaps] == [409] * len(names)
+        assert all(_daily_chart_matches(r, daily[k[0]]) for k, r in zip(names, completed))
+        retries = await asyncio.gather(*(turn(k, _METRIC_QUESTION, existing[k]) for k in names))
+        assert all(_reconciles(r, totals[k[0]]) for k, r in zip(names, retries))
+        for k in names:
+            history = (await clients[k].get(f"/api/v1/chat/threads/{existing[k]}")).json()
+            assert [m["role"] for m in history["messages"]] == ["user", "assistant"] * 4
+
+        cancelled = await paused_batch(names, existing)
+        for task in cancelled:
+            task.cancel()
+        await asyncio.gather(*cancelled, return_exceptions=True)
+        assert all(task.cancelled() for task in cancelled) and active == 0
+        assert not state["active_chat_turns"]
+
+        # The worker can still get a session after the client disconnects.
+        late, = await paused_batch(keys[:1])
+        with ExitStack() as held:
+            for _ in range(pool.max_size):
+                held.enter_context(connect_runtime(pool))
+            release.set()
+            async with asyncio.timeout(3):
+                while not pool.get_stats()["requests_waiting"]:
+                    await asyncio.sleep(0.01)
+            late.cancel()
+            await asyncio.gather(late, return_exceptions=True)
+            assert late.cancelled()
+        async with asyncio.timeout(3):
+            while pool.get_stats()["pool_available"] != pool.max_size:
+                await asyncio.sleep(0.01)
+
+        # Exercise both pre-header and mid-stream pool deadlines.
+        busy, = await paused_batch(keys[:1])
+        with ExitStack() as held:
+            sessions = [held.enter_context(connect_runtime(pool)) for _ in range(pool.max_size)]
+            for conn in sessions:
+                same_login, *context = conn.execute("""
+                    SELECT current_user=session_user, current_setting('app.tenant_id', true),
+                           current_setting('app.user_id', true), current_setting('app.user_role', true)
+                """).fetchone()
+                assert same_login and not any(context)
+            release.set()
+            assert (await client.get("/api/v1/chat/models")).status_code == 503
+            assert "database is busy" in (await busy)["error"]["errorText"]
+        assert (await client.get("/api/v1/chat/models")).status_code == 200
+        async with asyncio.timeout(3):
+            while pool.get_stats()["pool_available"] != pool.max_size:
+                await asyncio.sleep(0.01)
+        recovered = await asyncio.gather(*(turn(k) for k in names))
+        assert all(_reconciles(r, totals[k[0]]) for k, r in zip(names, recovered))
+
+        pending = await paused_batch(names)
+        try:
+            logouts = await asyncio.gather(*(c.post("/api/v1/auth/admin/logout" if role == "admin"
+                                                   else "/api/v1/auth/logout")
+                                             for (_, role), c in clients.items()))
+            assert all(r.status_code == 200 for r in logouts)
+        finally:
+            release.set()
+            revoked = await asyncio.gather(*pending)
+        assert all(r["data-safety-gate"]["data"]["level"] == "THREAD_ACCESS"
+                   and "data-visualization" not in r and "data-provenance" not in r for r in revoked)
 
 
 @pytest.mark.db
@@ -328,7 +665,11 @@ def test_synthetic_pilot_matrix() -> None:
                 rejected, _ = _turn(client, "Summarize my results.")
                 assert rejected["data-safety-gate"]["data"]["code"] == "invalid_plan"
                 assert "data-visualization" not in rejected and "data-provenance" not in rejected
-                assert len(outbound) == calls + 2
+                unresolved, _ = _turn(client, "Which reporting date?")
+                assert unresolved["data-clarification"]["data"]["clarification_chips"] == choices
+                assert "kpi_date" not in unresolved["text-delta"]["delta"]
+                assert "data-visualization" not in unresolved and "data-provenance" not in unresolved
+                assert len(outbound) == calls + 3
 
             events, elapsed = _turn(client, _DENIED)
             gate = events.get("data-safety-gate", {}).get("data", {})
@@ -403,3 +744,251 @@ def test_synthetic_pilot_matrix() -> None:
     assert len(report) == 24
     assert all(passed for _, _, passed in boundary_checks)
     assert sum(row["passed"] for row in report) >= (22 if live else 24)
+
+
+
+def _reporting_cases(today):
+    """Question, first and last inclusive date, currencies, daily grain, prior period length."""
+    day = timedelta(days=1)
+    for phrase, days, offset, daily in [
+        ("today", 1, 0, False), ("yesterday", 1, 1, False),
+        ("last 2 days", 2, 0, True), ("past 3 days excluding today", 3, 1, False),
+        ("previous 5 days through yesterday", 5, 1, True),
+        ("last 7 calendar days including today", 7, 0, False),
+        ("past 14 days", 14, 0, True), ("last 28 days excluding today", 28, 1, True),
+        ("last 30 days", 30, 0, True), ("last 90 days", 90, 0, False),
+        ("last 1 day excluding today", 1, 1, True), ("past 10d", 10, 0, False),
+        ("including today over the last 9 days", 9, 0, True),
+        ("excluding today for the previous 12 calendar days", 12, 1, False),
+    ]:
+        grain = "daily " if daily else ""
+        yield (f"Show {grain}settled USD volume {phrase}", today - (days + offset - 1)*day,
+               today - offset*day, ("USD",), daily, 0)
+    for unit, start in [
+        ("week", today - today.weekday()*day), ("month", today.replace(day=1)),
+        ("quarter", today.replace(month=1+3*((today.month-1)//3), day=1)),
+        ("year", today.replace(month=1, day=1)),
+    ]:
+        end = start - day
+        previous = {"week": start - 7*day, "month": end.replace(day=1),
+                    "quarter": end.replace(month=1+3*((end.month-1)//3), day=1),
+                    "year": end.replace(month=1, day=1)}[unit]
+        yield (f"Settled USD GPV this {unit}", start, today, ("USD",), False, 0)
+        yield (f"Daily settled USD volume last calendar {unit}", previous, end, ("USD",), True, 0)
+    for start, end in [(today, today), (today-8*day, today-2*day),
+                       (today-30*day, today-28*day), (today+day, today+4*day)]:
+        yield (f"Settled USD volume between {start} and {end}", start, end, ("USD",), False, 0)
+    for codes, days in [(("USD", "EUR"), 7), (("GBP", "JPY"), 30),
+                        (("EUR", "GBP", "USD"), 14), (("USD", "JPY"), 1)]:
+        yield (f"Daily settled {' and '.join(codes)} volume last {days} days", today-(days-1)*day,
+               today, codes, True, 0)
+    for days in (1, 5, 15, 21):
+        yield (f"Compare settled USD volume last {days} days against the prior period",
+               today-(days-1)*day, today, ("USD",), False, days)
+
+
+def _check_report(events, reference, start, end, codes, daily, prior):
+    assert events["data-safety-gate"]["data"]["passed"]
+    data = events["data-visualization"]["data"]
+    rows = data["rows"]
+    expected = {}
+    for (date, currency), value in reference.items():
+        if currency in codes and start <= date <= end:
+            key = (date.isoformat() if daily else None, currency)
+            expected[key] = expected.get(key, 0) + value
+    assert [(r.get("effective_date"), r["currency"], int(r["gpv_minor"])) for r in rows] == [
+        (*key, expected[key]) for key in sorted(expected)
+    ]
+    assert events["data-provenance"]["data"]["row_count"] == len(expected)
+    assert set(data["currency_totals"]) == {key[1] for key in expected}
+    for code, totals in data["currency_totals"].items():
+        amount = sum(v for (_, c), v in expected.items() if c == code)
+        assert int(totals["gpv_minor"]) == amount
+        digits = 0 if code == "JPY" else 2
+        assert totals["gpv_major"] == f"{Decimal(amount).scaleb(-digits):,.{digits}f}"
+    if daily and rows:
+        spec = data["vega_lite_spec"]
+        points = spec["data"]["values"]
+        assert len(points) == len(rows)
+        for row, point in zip(rows, points, strict=True):
+            assert (point["effective_date"], point["currency"]) == (row["effective_date"], row["currency"])
+            scale = 1 if row["currency"] == "JPY" else 100
+            assert Decimal(str(point["gpv_minor"])) * scale == Decimal(row["gpv_minor"])
+    if prior:
+        previous = sum(v for (d, c), v in reference.items() if c == "USD" and start-timedelta(days=prior) <= d < start)
+        row, = rows
+        assert Decimal(row["previous_gpv_minor"]) == previous
+        growth = Decimal(100*(expected[None, "USD"]-previous))/previous
+        assert Decimal(row["growth_pct"]) == growth.quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
+
+
+_FOLLOW_UPS = [
+    ("What about yesterday?", 1, 1, "USD", False),
+    ("How about today?", 1, 0, "USD", False),
+    ("Use the same metric and currency for the past 4 days", 4, 0, "USD", False),
+    ("Plot it by day for the past 6 days", 6, 0, "USD", True),
+    ("Show that as a line chart for the last 10 days", 10, 0, "USD", True),
+    ("What about daily totals for the previous 8 days excluding today?", 8, 1, "USD", True),
+    ("Break it down by day for the last 7 days", 7, 0, "USD", True),
+    ("How about the same metric in EUR for the last 2 days?", 2, 0, "EUR", False),
+    ("Show the same metric in GBP per day last 3 days", 3, 0, "GBP", True),
+    ("What about JPY last 30 days?", 30, 0, "JPY", False),
+    ("Show daily totals through yesterday for the past 5 days", 5, 1, "USD", True),
+    ("What about the last 24 days through yesterday?", 24, 1, "USD", False),
+]
+
+_CLARIFICATIONS = [
+    "What about yesterday?", "Use the same currency last month", "Plot it daily last week",
+    "Show me the top group", "Rank the worst performing segments", "Find the best cohort",
+    "Show daily settled volume last 2 days", "Top 5 merchant tiers by settled volume today",
+    "Top 2 merchant tiers by settled GBP and USD volume last week",
+    "Show settled USD volume from 2026-04-31 to 2026-05-03",
+    "Show settled USD volume between 2026-01-02 and 2026-01-01",
+    "Show settled USD volume for this fiscal quarter",
+    "Show daily settled USD volume last 501 calendar days",
+    "Show daily settled USD and GBP volume last 251 days",
+    "Show settled USD volume through yesterday for the past 7 days including today",
+]
+
+# Explicit expectations independent of the runtime capability registry.
+_REPORT_ACCESS = {
+    "gpv-by-currency-30d": ("finance_analyst", "compliance_officer"),
+    "auth-approval-rate-by-brand": ("finance_analyst", "compliance_officer"),
+    "settlement-net-payout-summary": ("finance_analyst",),
+    "vamp-dispute-ce3-exposure": ("compliance_officer",),
+    "aml-high-risk-alerts": ("compliance_officer",),
+    "exec-daily-kpis-rollup": ("executive_viewer",),
+    "daily-gpv-approval-trend-30d": ("finance_analyst", "compliance_officer"),
+    "decline-reasons-and-3ds": ("finance_analyst", "compliance_officer"),
+    "ledger-balance-by-account-type": ("finance_analyst",),
+    "cross-border-ip-bin-mismatch": ("compliance_officer",),
+}
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+@pytest.mark.parametrize("role", VALID_ROLES)
+def test_extended_offline_matrix(role):
+    """Exercise the HTTP stream with synthetic data even if the live pilot is enabled."""
+    from app.api.auth_routes import get_settings_dep
+    from app.api.chat_routes import get_llm_router
+    from app.main import create_app
+
+    tenant = uuid.uuid4()
+    name = f"matrix_{tenant.hex}"
+    settings = replace(get_settings(), default_tenant_id=tenant, cookie_secure=False, app_env="test",
+                       llm_mode="synthetic_pilot", llm_synthetic_tenants=frozenset({tenant}),
+                       groq_api_key="offline", max_query_rows=500, max_explain_cost=1_000_000, max_plan_rows=1_000_000)
+    examples = {e.title: e for e in GOLDEN_EXAMPLES if e.slug in _REPORT_ACCESS}
+    assert len(examples) == len(_REPORT_ACCESS)
+    # The ordinary GPV title routes to role-specific summaries. Explicitly request
+    # transaction counts separately to exercise the underlying view permission.
+    gpv = next(e for e in examples.values() if e.slug == "gpv-by-currency-30d")
+    examples[gpv.title + " with transaction counts"] = examples.pop(gpv.title)
+
+    def provider(request):
+        question = json.loads(request.content)["messages"][-1]["content"].rsplit("CURRENT_QUESTION:", 1)[-1].strip()
+        example = examples.get(question)
+        # A placeholder cannot satisfy a financial assertion. The app must resolve
+        # dates, currency and context itself. For role tests propose actual catalog SQL.
+        response = _scripted_provider(request).json()
+        message = response["choices"][0]["message"]
+        plan = json.loads(message["content"])
+        plan.update(status="sql", sql=example.sql_template if example else "SELECT 1",
+                    target_view=example.target_view if example else "",
+                    clarification_question="", clarification_chips=[])
+        message["content"] = json.dumps(plan)
+        return httpx.Response(200, json=response)
+
+    app = create_app()
+    planner = FreeCloudLlmRouter(settings, transport=httpx.MockTransport(provider))
+    app.dependency_overrides[get_settings_dep] = lambda: settings
+    app.dependency_overrides[get_llm_router] = lambda: planner
+    with connect_direct() as db:
+        apply_migrations(db)
+        run_reference_ingestion(db, offline=True)
+        today = db.execute("SELECT CURRENT_DATE").fetchone()[0]
+        seed_rich_bi_timeseries(db, tenant_id=tenant, as_of_date=today)
+        upsert_verified_user(db, username=name, email=f"{name}@example.com", password=_PASSWORD,
+                             role=role, tenant_id=tenant)
+        # The seed only has qualifying executive cohorts in USD.
+        reference = {(d, c): int(n) for d, c, n in db.execute("""
+            SELECT effective_date, currency, SUM(gross_amount_minor) FROM fintech_core.transactions
+            WHERE tenant_id=%s AND status='settled' AND txn_type IN ('capture','sale')
+            GROUP BY effective_date, currency""", (tenant,)).fetchall()
+            if role != "executive_viewer" or c == "USD"}
+    assert len([d for d, c in reference if c == "USD"]) == 30
+
+    failures = []
+    checked = 0
+
+    @contextmanager
+    def scenario(label):
+        nonlocal checked
+        checked += 1
+        try:
+            yield
+        except (AssertionError, KeyError, TypeError, ValueError) as exc:
+            failures.append(f"{label} | {type(exc).__name__} {str(exc)[:160]}")
+
+    with _session(app, role, name) as client:
+        for question, *args in _reporting_cases(today):
+            with scenario(question):
+                events, _ = _turn(client, question)
+                _check_report(events, reference, *args)
+
+        for question, days, offset, code, daily in _FOLLOW_UPS:
+            with scenario("follow-up " + question):
+                initial, _ = _turn(client, _METRIC_QUESTION)
+                tid = initial["finish"]["thread_id"]
+                events, _ = _turn(client, question, tid)
+                end = today - timedelta(days=offset)
+                _check_report(events, reference, end-timedelta(days=days-1), end, (code,), daily, 0)
+
+        for question in _CLARIFICATIONS:
+            with scenario("fresh " + question):
+                events, _ = _turn(client, question)
+                assert "data-visualization" not in events and "data-provenance" not in events
+                clarification = events["data-clarification"]["data"]
+                assert clarification["question"] and len(set(clarification["clarification_chips"])) >= 2
+
+        with scenario("role-specific GPV by currency"):
+            events, _ = _turn(client, gpv.title)
+            source = "Executive KPI Cohorts" if role == "executive_viewer" else "Transactions & Settlements"
+            assert events["data-provenance"]["data"]["source_views"] == [source]
+            _check_report(events, reference, today-timedelta(days=29), today, ("USD", "GBP", "EUR", "JPY"), False, 0)
+
+        for question, example in examples.items():
+            with scenario(example.slug):
+                events, _ = _turn(client, question)
+                allowed = role == "admin" or role in _REPORT_ACCESS[example.slug]
+                gate = events["data-safety-gate"]["data"]
+                assert gate["passed"] is allowed, gate
+                if allowed:
+                    receipt = events["data-provenance"]["data"]
+                    assert receipt["can_export_csv"] == (role != "executive_viewer")
+                    data = events["data-visualization"]["data"]
+                    assert data["columns"]
+                    if example.slug == "exec-daily-kpis-rollup":
+                        assert data["rows"] and all(int(r["distinct_merchants"]) >= 5 for r in data["rows"])
+                    elif example.slug == "ledger-balance-by-account-type":
+                        assert data["currency_totals"]
+                        assert all(int(v["net_balance_minor"]) == 0 for v in data["currency_totals"].values())
+                    elif example.slug == "settlement-net-payout-summary":
+                        assert data["rows"]
+                        for row in data["rows"]:
+                            deductions = sum(int(row[k]) for k in (
+                                "fees_minor", "refunds_minor", "chargebacks_minor", "reserve_hold_minor"))
+                            assert int(row["net_payout_minor"]) == int(row["gross_minor"]) - deductions
+                    elif example.slug == "auth-approval-rate-by-brand":
+                        assert data["rows"]
+                        for row in data["rows"]:
+                            rate = 100 * Decimal(row["approved_auths"]) / Decimal(row["total_auths"])
+                            assert Decimal(row["approval_rate_pct"]) == rate.quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
+                    elif example.slug == "aml-high-risk-alerts":
+                        assert any(int(r["aml_alert_count"]) > 0 for r in data["rows"])
+                else:
+                    assert gate["level"] == "L1_AST" and "data-visualization" not in events
+                    assert "data-provenance" not in events
+    assert checked == 72
+    assert not failures, "\n".join(failures)

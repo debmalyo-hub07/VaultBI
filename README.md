@@ -35,6 +35,8 @@ Configure the repository-root `.env` privately before starting the servers.
 | `EMAIL_OTP_PROVIDER` | `console` for development or test, `gmail_api` or `brevo` for inbox delivery |
 | `LLM_MODE`, `LLM_SYNTHETIC_TENANTS`, `GROQ_API_KEY` | Optional live planning settings described below |
 
+Each API worker opens runtime connections on demand and keeps up to eight in its pool. Allow for that total across workers plus separate health and maintenance connections. A request waiting more than five seconds for a connection receives HTTP 503. Once streaming starts, a checkout timeout produces a retryable stream error. Chat releases its connection during model planning and rechecks the session and role on checkout before using the result. Use a runtime endpoint that supports PostgreSQL `DISCARD ALL` to reset the session between requests. Restart workers after changing the runtime URL or enabling the live planner.
+
 For a fresh database, run the migrations, grant `vaultbi_api` to the dedicated login you provisioned, then seed the workspace and its accounts. In the grant example, use the name of your actual API login.
 
 ```bash
@@ -88,6 +90,10 @@ bash tests/run-codespaces-rollout.sh mock
 Use Python 3.12 to match CI. The runner checks the active virtual environment, the project virtual environment, then Python on PATH. It accepts Python 3.12 and 3.13 and stops before starting Docker if neither is available. If the default Python is 3.14, create the environment with `python3.12 -m venv .venv` before activating it.
 
 The **Synthetic checks** GitHub Actions workflow runs the same backend suite and the frontend tests and build. It uses manual dispatch and requires no repository secrets. The workflow must be on the default branch before an operator can select a branch and dispatch it from the Actions tab.
+
+On a single worker, overlapping requests for the same existing conversation receive HTTP 409. Retry after the current reply finishes. Multiple workers would require shared coordination for this guarantee. The checkout queue is a capacity control and does not enforce a per-user request quota.
+
+For optional local stress coverage, set `VAULTBI_STRESS_ROUNDS=3` and run `python -m pytest tests/phase3/test_pilot_eval.py -k concurrent -s` with the isolated test database settings below. Each round runs 25, 50 and 100 concurrent totals followed by equally sized chart batches with a mocked planner. Latencies measure batch submission to complete in-process response in milliseconds (median, P95, P99).
 
 To run selected tests against an existing synthetic test database, use a database named `vaultbi_test` or `vaultbi_test_<suffix>`. Set `VAULTBI_TEST_DATABASE_URL` and `VAULTBI_TEST_RUNTIME_URL` for its direct and restricted runtime connections, then run:
 
