@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { AnimatePresence, motion } from "motion/react";
-import { LogOut, Menu, Moon, Sun, X } from "lucide-react";
+import { ArrowUpRight, ChartNoAxesCombined, LogOut, Menu, MessageSquare, Moon, Sun, X } from "lucide-react";
 import {
   ApiClientError,
   fetchChatModels,
@@ -27,7 +27,10 @@ import type {
 import { useTheme } from "@/components/theme-provider";
 import { VaultBrand } from "@/components/VaultBrand";
 import { SessionActivity } from "@/components/auth/SessionActivity";
+import { ProfileLink } from "@/components/auth/ProfileLink";
 import { AssistantTurnCard } from "@/components/copilot/AssistantTurnCard";
+import { ExecutiveDashboard } from "@/components/copilot/ExecutiveDashboard";
+import { FinanceDashboard } from "@/components/copilot/FinanceDashboard";
 import { OverviewDashboard } from "@/components/copilot/OverviewDashboard";
 import { PromptComposer } from "@/components/copilot/PromptComposer";
 import { ProvenanceDrawer } from "@/components/copilot/ProvenanceDrawer";
@@ -37,6 +40,8 @@ import { CommandPalette } from "./CommandPalette";
 
 interface WorkspaceShellProps {
   username: string;
+  displayName?: string | null;
+  role?: string;
   capabilities: SessionCapabilities;
   apiBase?: "/api/proxy" | "/api/admin";
   embedded?: boolean;
@@ -46,20 +51,29 @@ type WorkspaceTab = "copilot" | "approvals";
 
 export function WorkspaceShell({
   username,
+  displayName,
+  role,
   capabilities,
   apiBase = "/api/proxy",
   embedded = false,
 }: WorkspaceShellProps) {
+  const isExecutive = role === "executive_viewer";
+  const hasOverview = role === "finance_analyst" || isExecutive;
+  const overviewRole = isExecutive ? "Executive" : "Finance";
   const [logoutError, setLogoutError] = useState(false);
   const { theme, toggleTheme } = useTheme();
 
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>("copilot");
+  const isCompliance = role === "compliance_officer" && capabilities.canReviewApprovals;
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(isCompliance ? "approvals" : "copilot");
+  const [workspaceView, setWorkspaceView] = useState<"overview" | "analysis">("overview");
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(true);
+  const [overviewLoadedAt, setOverviewLoadedAt] = useState<Date | null>(null);
+  const [overviewRefreshFailed, setOverviewRefreshFailed] = useState(false);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [analysisContext, setAnalysisContext] = useState<AnalysisContext>({});
@@ -73,28 +87,67 @@ export function WorkspaceShell({
   const [modelLoadFailed, setModelLoadFailed] = useState(false);
   const [chosenModel, setChosenModel] = useState("");
   const [modelReload, setModelReload] = useState(0);
+  const [draft, setDraft] = useState("");
+  const [suggestedPrompt, setSuggestedPrompt] = useState<string | null>(null);
+  const [composerFocus, setComposerFocus] = useState(0);
   const selectedModel = models?.includes(chosenModel) ? chosenModel : models?.[0] ?? "";
 
   const abortRef = useRef<AbortController | null>(null);
   const selectionRef = useRef(0);
   const generationRef = useRef(0);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const overviewInFlight = useRef(false);
+  const conversationDialogRef = useRef<HTMLDialogElement>(null);
+  const conversationMenuTriggerRef = useRef<HTMLButtonElement>(null);
 
   const tabs = useMemo(() => {
     const items: Array<{ key: WorkspaceTab; label: string; badge?: number }> = [
       { key: "copilot", label: "BI Copilot" },
     ];
     if (capabilities.canReviewApprovals) {
-      items.push({
+      const queue: (typeof items)[number] = {
         key: "approvals",
         label: "Review Queue",
         badge: pendingApprovalsCount > 0 ? pendingApprovalsCount : undefined,
-      });
+      };
+      if (isCompliance) items.unshift(queue);
+      else items.push(queue);
     }
     return items;
-  }, [capabilities.canReviewApprovals, pendingApprovalsCount]);
+  }, [capabilities.canReviewApprovals, isCompliance, pendingApprovalsCount]);
+
+  const loadRoleOverview = useCallback(async () => {
+    if (overviewInFlight.current) return;
+    overviewInFlight.current = true;
+    setOverviewLoading(true);
+    try {
+      setOverview(await fetchOverview(apiBase));
+      setOverviewLoadedAt(new Date());
+      setOverviewRefreshFailed(false);
+    } catch (error) {
+      if (error instanceof ApiClientError && (error.status === 401 || error.status === 403)) {
+        setOverview(null);
+        setOverviewLoadedAt(null);
+      }
+      setOverviewRefreshFailed(true);
+    } finally {
+      overviewInFlight.current = false;
+      setOverviewLoading(false);
+    }
+  }, [apiBase]);
 
   const loadInitialData = useCallback(async () => {
+    if (hasOverview) {
+      void loadRoleOverview();
+      const selection = selectionRef.current;
+      try {
+        const list = await fetchThreads(apiBase);
+        if (selection === selectionRef.current) setThreads(list);
+      } catch {
+        // The overview and composer can be used without the conversation list.
+      }
+      return;
+    }
     setOverviewLoading(true);
     try {
       const [overviewResult, threadResult] = await Promise.allSettled([fetchOverview(apiBase), fetchThreads(apiBase)]);
@@ -104,7 +157,7 @@ export function WorkspaceShell({
     } finally {
       setOverviewLoading(false);
     }
-  }, [apiBase]);
+  }, [apiBase, hasOverview, loadRoleOverview]);
 
   useEffect(() => {
     void loadInitialData();
@@ -134,9 +187,42 @@ export function WorkspaceShell({
   }, []);
 
   useEffect(() => {
+    if (hasOverview && (workspaceView !== "analysis" || turns.length === 0)) return;
     const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     bottomRef.current?.scrollIntoView({ behavior: reduceMotion ? "instant" : "smooth" });
-  }, [turns]);
+  }, [turns, hasOverview, workspaceView]);
+
+  useEffect(() => {
+    const dialog = conversationDialogRef.current;
+    if (!hasOverview || !mobileSidebarOpen || !dialog) return;
+    const trigger = conversationMenuTriggerRef.current;
+    const desktop = window.matchMedia("(min-width: 48rem)");
+    const closeOnDesktop = () => { if (desktop.matches) setMobileSidebarOpen(false); };
+    dialog.showModal();
+    desktop.addEventListener("change", closeOnDesktop);
+    return () => {
+      desktop.removeEventListener("change", closeOnDesktop);
+      dialog.close();
+      if (!desktop.matches) trigger?.focus();
+    };
+  }, [hasOverview, mobileSidebarOpen]);
+
+  const openCopilot = () => {
+    setWorkspaceView("analysis");
+    if (window.matchMedia("(pointer: fine)").matches) setComposerFocus((version) => version + 1);
+  };
+
+  const useStarterPrompt = (prompt: string) => {
+    setActiveTab("copilot");
+    if (hasOverview) setWorkspaceView("analysis");
+    if (draft.trim() && draft.trim() !== prompt) {
+      setSuggestedPrompt(prompt);
+      return;
+    }
+    setDraft(prompt);
+    setSuggestedPrompt(null);
+    setComposerFocus((version) => version + 1);
+  };
 
   const handleSelectThread = async (threadId: string) => {
     const selection = ++selectionRef.current;
@@ -148,6 +234,7 @@ export function WorkspaceShell({
     setMobileSidebarOpen(false);
     setActiveThreadId(threadId);
     setActiveTab("copilot");
+    if (hasOverview) setWorkspaceView("analysis");
     try {
       const detail = await fetchThreadDetail(threadId, apiBase);
       if (selection !== selectionRef.current) return;
@@ -193,6 +280,7 @@ export function WorkspaceShell({
     setTurns([]);
     setMobileSidebarOpen(false);
     setActiveTab("copilot");
+    if (hasOverview) openCopilot();
   };
 
   const handleStopStream = () => {
@@ -226,6 +314,7 @@ export function WorkspaceShell({
       return false;
     }
     setActiveTab("copilot");
+    if (hasOverview) setWorkspaceView("analysis");
     setContextNotice(null);
     const selection = selectionRef.current;
 
@@ -277,7 +366,7 @@ export function WorkspaceShell({
               updateAssistant((t) => ({
                 ...t,
                 safetyGate: ev.data,
-                status: ev.data.passed ? t.status : "blocked",
+                status: ev.data.passed ? t.status : ev.data.level === "LLM_ROUTER" ? "error" : "blocked",
               }));
               break;
             case "data-clarification":
@@ -384,19 +473,22 @@ export function WorkspaceShell({
 
   return (
     <div
-      className={`flex ${embedded ? "h-full" : "h-dvh"} flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)] overflow-hidden`}
+      className={`${hasOverview ? "finance-shell " : ""}flex ${embedded ? "h-full" : "h-dvh"} flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)] overflow-hidden`}
     >
-      {!embedded && <SessionActivity />}
+      {!embedded && <SessionActivity expectedRole={role} />}
       {logoutError && <p role="alert" className="px-5 py-2 text-xs text-[var(--accent-danger)]">Sign-out failed. Try again.</p>}
       {/* Unified Header (hidden when embedded inside Admin Command Console) */}
       {!embedded && (
-        <header className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 sm:flex-nowrap sm:px-6">
+        <header className={`${hasOverview ? "finance-topbar " : ""}flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 sm:flex-nowrap sm:px-6`}>
           <div className="flex min-w-0 flex-wrap items-center gap-2 sm:flex-nowrap sm:gap-3">
             {activeTab === "copilot" && (
               <button
+                ref={hasOverview ? conversationMenuTriggerRef : undefined}
                 type="button"
                 onClick={() => setMobileSidebarOpen(true)}
                 aria-label="Open conversations"
+                aria-haspopup={hasOverview ? "dialog" : undefined}
+                aria-expanded={hasOverview ? mobileSidebarOpen : undefined}
                 className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-card)] md:hidden cursor-pointer"
               >
                 <Menu className="h-5 w-5" />
@@ -406,6 +498,7 @@ export function WorkspaceShell({
               <VaultBrand size={30} />
             </Link>
 
+          {hasOverview ? <span className="finance-role-label">{overviewRole}</span> : (
           <nav aria-label="Workspace" className="flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1 text-xs sm:ml-3">
             {tabs.map((tab) => {
               const active = activeTab === tab.key;
@@ -436,13 +529,22 @@ export function WorkspaceShell({
               );
             })}
           </nav>
+          )}
         </div>
 
+        {hasOverview && (
+          <nav aria-label={`${overviewRole} workspace`} className="finance-workspace-nav">
+            <button type="button" aria-pressed={workspaceView === "overview"} onClick={() => setWorkspaceView("overview")}>
+              <ChartNoAxesCombined size={16} aria-hidden /> Overview
+            </button>
+            <button type="button" aria-pressed={workspaceView === "analysis"} onClick={() => setWorkspaceView("analysis")}>
+              <MessageSquare size={15} aria-hidden /> Copilot
+            </button>
+          </nav>
+        )}
+
         <div className="flex items-center gap-2">
-          <span className="hidden sm:inline-block text-xs font-medium text-[var(--text-secondary)] px-2">
-            {username}
-          </span>
-          <Link href="/profile" className="rounded-lg border border-[var(--border-subtle)] px-2 py-1.5 text-xs">Profile</Link>
+          <ProfileLink name={displayName || username} />
           <button
             type="button"
             onClick={toggleTheme}
@@ -470,14 +572,14 @@ export function WorkspaceShell({
           {activeTab === "copilot" && (
             <motion.div
               key="copilot"
-              initial={{ opacity: 0, y: 6 }}
+              initial={hasOverview ? false : { opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6 }}
               transition={{ duration: 0.2 }}
               className="flex h-full"
             >
               {/* Desktop Thread Rail */}
-              <div className="hidden w-64 shrink-0 md:block">
+              <div className={`hidden ${hasOverview ? "finance-thread-rail" : "w-64"} shrink-0 ${isExecutive && workspaceView === "overview" ? "" : "md:block"}`}>
                 <ThreadSidebar
                   threads={threads}
                   activeThreadId={activeThreadId}
@@ -487,6 +589,28 @@ export function WorkspaceShell({
               </div>
 
               {/* Mobile Thread Drawer */}
+              {hasOverview ? (
+                <dialog
+                  ref={conversationDialogRef}
+                  className="finance-conversation-dialog"
+                  aria-labelledby="finance-conversations-title"
+                  onCancel={(event) => { event.preventDefault(); setMobileSidebarOpen(false); }}
+                >
+                  <div className="finance-conversation-heading">
+                    <h2 id="finance-conversations-title">Conversations</h2>
+                    <button type="button" autoFocus aria-label="Close conversations" className="finance-control"
+                      onClick={() => setMobileSidebarOpen(false)}><X size={18} aria-hidden /></button>
+                  </div>
+                  <div className="min-h-0 flex-1">
+                    <ThreadSidebar
+                      threads={threads}
+                      activeThreadId={activeThreadId}
+                      onSelectThread={(id) => void handleSelectThread(id)}
+                      onNewThread={handleNewThread}
+                    />
+                  </div>
+                </dialog>
+              ) : (
               <AnimatePresence>
                 {mobileSidebarOpen && (
                   <>
@@ -523,18 +647,52 @@ export function WorkspaceShell({
                   </>
                 )}
               </AnimatePresence>
+              )}
 
-              {/* Center Feed + Composer */}
-              <div className="flex flex-1 flex-col overflow-hidden">
-                <div className="aurora-surface flex-1 overflow-y-auto px-3 py-5 sm:px-6 sm:py-7">
+              {hasOverview && (
+                <main hidden={workspaceView !== "overview"} className="finance-workspace finance-dashboard-scroll">
+                  {isExecutive ? (
+                    <ExecutiveDashboard overview={overview} loading={overviewLoading} refreshFailed={overviewRefreshFailed}
+                      onRefresh={() => void loadRoleOverview()} onOpenCopilot={openCopilot} />
+                  ) : (
+                    <FinanceDashboard overview={overview} loading={overviewLoading} lastLoaded={overviewLoadedAt}
+                      refreshFailed={overviewRefreshFailed} onRefresh={() => void loadRoleOverview()} onOpenCopilot={openCopilot} />
+                  )}
+                </main>
+              )}
+              <div
+                role={hasOverview ? "main" : undefined}
+                hidden={hasOverview && workspaceView === "overview"}
+                className={`${hasOverview && workspaceView === "overview" ? "hidden" : "flex"} min-w-0 flex-1 flex-col overflow-hidden`}
+              >
+                <div className={`${hasOverview ? "finance-workspace" : "aurora-surface"} flex-1 overflow-y-auto px-3 py-5 sm:px-6 sm:py-7`}>
                   <div className="mx-auto max-w-4xl space-y-5">
+                    {hasOverview && (
+                      <header className="finance-analysis-heading">
+                        <h1>{overviewRole} Copilot</h1>
+                        {turns.length === 0 && !threadLoading && <p>{isExecutive ? "Ask about trends across eligible merchant cohorts." : "Ask about settled payments, authorizations, or a ledger entry."}</p>}
+                      </header>
+                    )}
                     {turns.length === 0 ? (
-                      <OverviewDashboard
-                        overview={overview}
-                        loading={overviewLoading}
-                        onRetry={() => void loadInitialData()}
-                        onRunPrompt={(prompt) => void handleSendPrompt(prompt)}
-                      />
+                      hasOverview ? (
+                        !threadLoading && Boolean(overview?.starter_prompts.length) && (
+                          <section className="finance-card finance-analysis-starters" aria-label="Suggested questions">
+                            <h2>Suggested questions</h2>
+                            {overview?.starter_prompts.map((prompt) => (
+                              <button type="button" key={prompt} onClick={() => useStarterPrompt(prompt)}>
+                                <span>{prompt}</span><ArrowUpRight size={16} aria-hidden />
+                              </button>
+                            ))}
+                          </section>
+                        )
+                      ) : (
+                        <OverviewDashboard
+                          overview={overview}
+                          loading={overviewLoading}
+                          onRetry={() => void loadInitialData()}
+                          onSelectPrompt={useStarterPrompt}
+                        />
+                      )
                     ) : (
                       turns.map((turn, idx) => (
                         <AssistantTurnCard
@@ -551,6 +709,21 @@ export function WorkspaceShell({
                 </div>
 
                 <PromptComposer
+                  draft={draft}
+                  setDraft={setDraft}
+                  focusRequest={composerFocus}
+                  suggestedPrompt={suggestedPrompt}
+                  onKeepDraft={() => {
+                    setSuggestedPrompt(null);
+                    setComposerFocus((version) => version + 1);
+                  }}
+                  onUseSuggestion={() => {
+                    if (!suggestedPrompt) return;
+                    setDraft(suggestedPrompt);
+                    setSuggestedPrompt(null);
+                    setComposerFocus((version) => version + 1);
+                  }}
+                  modelSettingsHref={apiBase === "/api/admin" ? "/admin/model-studio" : undefined}
                   isStreaming={isStreaming}
                   disabled={threadLoading || resettingContext}
                   activeContextLabel={activeContextLabel}
@@ -576,9 +749,9 @@ export function WorkspaceShell({
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6 }}
               transition={{ duration: 0.2 }}
-              className="h-full overflow-y-auto"
+              className="aurora-surface h-full overflow-y-auto"
             >
-              <ReviewQueuePanel apiBase={apiBase} onPendingCountChange={setPendingApprovalsCount} />
+              <ReviewQueuePanel apiBase={apiBase} onPendingCountChange={setPendingApprovalsCount} complianceWorkspace={isCompliance} />
             </motion.div>
           )}
         </AnimatePresence>
@@ -591,12 +764,12 @@ export function WorkspaceShell({
         onClose={() => setDrawerProvenance(null)}
       />
 
-      <CommandPalette
+      {commandOpen && <CommandPalette
         open={commandOpen}
         prompts={overview?.starter_prompts ?? []}
         onClose={() => setCommandOpen(false)}
-        onSelectPrompt={(prompt) => void handleSendPrompt(prompt)}
-      />
+        onSelectPrompt={useStarterPrompt}
+      />}
     </div>
   );
 }

@@ -6,12 +6,14 @@ import { useRouter } from "next/navigation";
 import { motion } from "motion/react";
 import { ArrowRight, Loader2 } from "lucide-react";
 import { VaultBrand } from "@/components/VaultBrand";
+import { BackendReconnectCard } from "@/components/auth/BackendReconnectCard";
 import { PasswordField } from "@/components/auth/PasswordField";
 import { ApiClientError, fetchAdminSession, loginAdminAccount } from "@/lib/api-client";
 
 export default function AdminLoginPage() {
   const router = useRouter();
   const [checking, setChecking] = useState(true);
+  const [backendUnavailable, setBackendUnavailable] = useState(false);
   const [adminExists, setAdminExists] = useState(true);
 
   const [identifier, setIdentifier] = useState("");
@@ -27,6 +29,7 @@ export default function AdminLoginPage() {
         router.replace("/admin");
         return;
       }
+      setBackendUnavailable(Boolean(s.backend_unavailable));
       setAdminExists(s.admin_exists ?? true);
       setChecking(false);
     });
@@ -49,13 +52,17 @@ export default function AdminLoginPage() {
     }
   };
 
+  if (backendUnavailable) {
+    return <BackendReconnectCard portal="admin" portalLabel="Admin Console" recoveryHref="/admin/login" />;
+  }
+
   return (
-    <div className="aurora-surface flex min-h-dvh flex-col items-center justify-center px-4 py-10">
+    <div className="auth-entry-surface flex min-h-dvh flex-col items-center justify-center px-4 py-10">
       <motion.div
         initial={{ opacity: 0, y: 12 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.35 }}
-        className="surface-light w-full max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-6 shadow-2xl sm:p-8"
+        className="auth-entry-card surface-light w-full max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-6 sm:p-8"
       >
         <div className="mb-6 flex items-center justify-between">
           <Link href="/" className="flex items-center gap-2 text-sm font-bold text-[var(--text-primary)]">

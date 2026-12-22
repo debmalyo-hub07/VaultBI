@@ -24,7 +24,7 @@ from app.auth.security import (
     hmac_sha256_hex,
     verify_password,
 )
-from app.config import Settings
+from app.config import CONSOLE_OTP_ENVIRONMENTS, Settings
 from app.db.connection import actor_transaction
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,64}$")
@@ -49,6 +49,7 @@ class AuthenticatedUser:
     is_verified: bool
     is_active: bool
     admin_allowed: bool = False
+    display_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,7 @@ def _row_to_user(row: tuple[Any, ...]) -> AuthenticatedUser:
         is_verified=bool(row[5]),
         is_active=bool(row[6]),
         admin_allowed=bool(row[7]) if len(row) > 7 else False,
+        display_name=row[8] if len(row) > 8 else None,
     )
 
 
@@ -435,6 +437,9 @@ def authenticate_user(
 
         user = _row_to_user(row[:8])
         stored_hash = row[8]
+        if stored_hash is None:
+            dummy_password_check(password)
+            raise AuthServiceError(401, "Invalid credentials.")
         if not verify_password(password, stored_hash):
             raise AuthServiceError(401, "Invalid credentials.")
         if not user.is_active:
@@ -576,7 +581,7 @@ def get_active_user_by_id(conn: psycopg.Connection, user_id: uuid.UUID) -> Authe
     with conn.transaction():
         row = conn.execute(
             """
-            SELECT user_id, tenant_id, username, email, role, is_verified, is_active, admin_allowed
+            SELECT user_id, tenant_id, username, email, role, is_verified, is_active, admin_allowed, display_name
             FROM auth_core.users
             WHERE user_id = %s
             """,
@@ -814,7 +819,7 @@ def _otp_provider_health(settings: Settings) -> dict[str, Any]:
         )
         sender = settings.gmail_sender_email
     else:
-        configured = settings.app_env != "production"
+        configured = provider == "console" and settings.app_env in CONSOLE_OTP_ENVIRONMENTS
         sender = ""
     return {
         "provider": provider,

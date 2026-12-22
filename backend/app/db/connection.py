@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from typing import Iterator
 
 import psycopg
+from psycopg_pool import ConnectionPool
 
 from app.environment import load_project_environment
 
@@ -89,13 +90,33 @@ def connect_pooler(*, autocommit: bool = False) -> Iterator[psycopg.Connection]:
         yield conn
 
 
+def _reset_runtime(conn: psycopg.Connection) -> None:
+    # Clear session settings, temporary objects and role changes between borrowers.
+    # A reset exception makes psycopg_pool discard the connection.
+    conn.autocommit = True
+    try:
+        conn.execute("DISCARD ALL")
+    finally:
+        conn.autocommit = False
+
+
+def runtime_pool(url: str) -> ConnectionPool:
+    return ConnectionPool(
+        url, kwargs={"prepare_threshold": None}, min_size=0, max_size=8,
+        timeout=5, max_idle=60, open=False, reset=_reset_runtime,
+        check=ConnectionPool.check_connection,
+    )
+
+
 @contextmanager
-def connect_runtime() -> Iterator[psycopg.Connection]:
+def connect_runtime(pool: ConnectionPool | None = None, *, timeout: float | None = None) -> Iterator[psycopg.Connection]:
     """Connect the API with a database login that has only application privileges."""
     url = os.getenv("DATABASE_URL_RUNTIME", "").strip()
     if not url:
         raise RuntimeError("DATABASE_URL_RUNTIME must use a dedicated VaultBI API login.")
-    with psycopg.connect(url, prepare_threshold=None) as conn:
+    if pool is not None and pool.conninfo != url:
+        raise RuntimeError("Runtime database configuration changed. Restart the API.")
+    with (pool.connection(timeout=timeout) if pool is not None else psycopg.connect(url, prepare_threshold=None)) as conn:
         allowed = conn.execute(
             """
             SELECT NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)

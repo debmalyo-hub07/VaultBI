@@ -23,6 +23,7 @@ export async function GET() {
     user: {
       username: result.user.username,
       email: result.user.email,
+      role: result.user.role,
     },
     capabilities: result.capabilities,
   });

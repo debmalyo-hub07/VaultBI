@@ -9,6 +9,7 @@ import {
   getSortedRowModel,
   useReactTable,
   type ColumnDef,
+  type SortingFn,
   type SortingState,
 } from "@tanstack/react-table";
 import { ArrowUpDown, Search } from "lucide-react";
@@ -16,9 +17,11 @@ import { ArrowUpDown, Search } from "lucide-react";
 interface DataResultsTableProps {
   columns: string[];
   rows: Array<Record<string, unknown>>;
+  columnSorting?: Record<string, SortingFn<Record<string, unknown>>>;
+  showSearch?: boolean;
 }
 
-export function DataResultsTable({ columns, rows }: DataResultsTableProps) {
+export function DataResultsTable({ columns, rows, columnSorting, showSearch = true }: DataResultsTableProps) {
   const [sorting, setSorting] = useState<SortingState>([]);
   const [globalFilter, setGlobalFilter] = useState("");
   const numericColumns = useMemo(() => new Set(columns.filter((column) => {
@@ -32,6 +35,7 @@ export function DataResultsTable({ columns, rows }: DataResultsTableProps) {
     () =>
       columns.map((colKey) => ({
         accessorKey: colKey,
+        sortingFn: columnSorting?.[colKey] ?? "auto",
         header: () => colKey.replaceAll("_", " "),
         cell: (info) => {
           const val = info.getValue();
@@ -39,13 +43,13 @@ export function DataResultsTable({ columns, rows }: DataResultsTableProps) {
           return String(val);
         },
       })),
-    [columns],
+    [columns, columnSorting],
   );
 
   const table = useReactTable({
     data: rows,
     columns: tableColumns,
-    state: { sorting, globalFilter },
+    state: { sorting, globalFilter: showSearch ? globalFilter : "" },
     onSortingChange: setSorting,
     onGlobalFilterChange: setGlobalFilter,
     getCoreRowModel: getCoreRowModel(),
@@ -66,7 +70,7 @@ export function DataResultsTable({ columns, rows }: DataResultsTableProps) {
   return (
     <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 sm:p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="relative min-w-0 max-w-xs flex-1">
+        {showSearch && <div className="relative min-w-0 max-w-xs flex-1">
           <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
           <input
             type="text"
@@ -76,7 +80,7 @@ export function DataResultsTable({ columns, rows }: DataResultsTableProps) {
             aria-label="Filter result rows"
             className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] py-1.5 pl-8 pr-3 text-xs outline-none focus:border-[var(--accent-primary)]"
           />
-        </div>
+        </div>}
         <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
           {table.getFilteredRowModel().rows.length} row(s)
         </span>

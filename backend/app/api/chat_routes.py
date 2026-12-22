@@ -8,10 +8,12 @@ import json
 import uuid
 from contextlib import suppress
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Any, AsyncIterator, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from anyio import CancelScope
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
+from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, Field
 
 from app.agent.formatter import (
@@ -23,11 +25,12 @@ from app.agent.formatter import (
     write_query_audit_log,
 )
 from app.agent.llm_router import FreeCloudLlmRouter
-from app.agent.memory import ThreadAccessError, readable_context, reset_thread_context, save_chat_message
+from app.agent.memory import ThreadAccessError, ThreadBusy, TurnLease, readable_context, reset_thread_context, save_chat_message
 from app.agent.overview import build_overview_payload
-from app.agent.pipeline import AgentStreamEvent, run_bi_agent_turn
+from app.agent.pipeline import AgentStreamEvent, PlanningHooks, run_bi_agent_turn
 from app.api.auth_routes import (
     AuthenticatedUser,
+    checkout_runtime,
     get_current_chat_actor,
     get_db_conn,
     get_governance_reviewer,
@@ -54,9 +57,11 @@ class HitlDecisionRequest(BaseModel):
     reason: str = Field(default="", max_length=500)
 
 
-def get_llm_router(settings: Settings = Depends(get_settings_dep)) -> FreeCloudLlmRouter:
+def get_llm_router(request: Request, settings: Settings = Depends(get_settings_dep),
+                   user: AuthenticatedUser = Depends(get_current_chat_actor)) -> FreeCloudLlmRouter:
     """Dependency factory so tests can cleanly override the LLM router."""
-    return FreeCloudLlmRouter(settings)
+    return FreeCloudLlmRouter(settings, client=getattr(request.state, "planner_client", None),
+                              budget=getattr(request.state, "planner_budget", None), user_id=user.user_id)
 
 
 def _format_sse_frame(payload: dict[str, Any]) -> str:
@@ -74,9 +79,38 @@ def list_chat_models(
     return {"models": llm_router.models_for(user.tenant_id)}
 
 
+async def reserve_chat_turn(
+    payload: ChatStreamRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(get_current_chat_actor),
+    conn: Any = Depends(get_db_conn),
+) -> AsyncIterator[ChatStreamRequest]:
+    """Use a token-checked reservation across workers, with expiry for crashed workers."""
+    lease = TurnLease(uuid.uuid4(), payload.thread_id)
+    if payload.thread_id:
+        try:
+            lease.acquire(conn, user)
+        except ThreadBusy as exc:
+            raise HTTPException(409, "A reply is in progress. Retry after it finishes.") from exc
+        except ThreadAccessError as exc:
+            raise HTTPException(404, "Thread not found.") from exc
+    request.state.turn_lease = lease
+    request.state.turn_conn = conn
+    try:
+        yield payload
+    finally:
+        if lease.thread_id:
+            with CancelScope(shield=True), suppress(ActorPermissionChanged, PoolTimeout):
+                current = request.state.turn_conn
+                if current is None:
+                    current = await checkout_runtime(request, request.state.db_scope)
+                lease.release(current, user)
+
+
 @router.post("/stream")
 async def stream_bi_chat(
-    payload: ChatStreamRequest,
+    request: Request,
+    payload: ChatStreamRequest = Depends(reserve_chat_turn),
     user: AuthenticatedUser = Depends(get_current_chat_actor),
     conn: Any = Depends(get_db_conn),
     settings: Settings = Depends(get_settings_dep),
@@ -91,10 +125,29 @@ async def stream_bi_chat(
     msg_id = f"msg_{uuid.uuid4().hex}"
     text_id = f"txt_{uuid.uuid4().hex}"
     queue: asyncio.Queue[AgentStreamEvent | None] = asyncio.Queue()
+    scope = getattr(request.state, "db_scope", None)
+
+    def _validate(fresh):
+        try:
+            actor = get_current_chat_actor(request, fresh, settings)
+        except HTTPException as exc:
+            raise ActorPermissionChanged("Your session changed. Sign in again.") from exc
+        if (actor.user_id, actor.tenant_id, actor.role) != (user.user_id, user.tenant_id, user.role):
+            raise ActorPermissionChanged("Your access changed. Reload the workspace.")
+        request.state.turn_lease.acquire(fresh, user, renew=True)
+
+    def _release():
+        request.state.turn_conn = None
+        scope.close()
+
+    async def _resume():
+        fresh = await checkout_runtime(request, scope, _validate)
+        request.state.turn_conn = fresh
+        return fresh
 
     async def _produce() -> None:
         try:
-            async for event in run_bi_agent_turn(
+            events = run_bi_agent_turn(
                 conn,
                 settings=settings,
                 router=llm_router,
@@ -104,8 +157,13 @@ async def stream_bi_chat(
                 question=payload.question,
                 thread_id=payload.thread_id,
                 model_id=payload.model_id,
-            ):
+                planning_hooks=PlanningHooks(_release, _resume) if scope is not None else None,
+                lease=request.state.turn_lease,
+            )
+            async for event in events:
                 await queue.put(event)
+                if event.event_type == "data-stage-status":
+                    await asyncio.sleep(0)
         except (ActorPermissionChanged, ThreadAccessError) as exc:
             await queue.put(
                 AgentStreamEvent(
@@ -115,10 +173,22 @@ async def stream_bi_chat(
             )
             await queue.put(AgentStreamEvent("text-delta", {"delta": str(exc)}))
             await queue.put(AgentStreamEvent("finish", {"finishReason": "error"}))
+        except PoolTimeout:
+            await queue.put(AgentStreamEvent("error", {"errorText": "The database is busy. Please retry shortly."}))
         except Exception:
             await queue.put(AgentStreamEvent("error", {"errorText": "The analysis failed. Try again."}))
         finally:
-            await queue.put(None)
+            try:
+                # Release as soon as processing ends, even for a slow SSE reader.
+                lease = request.state.turn_lease
+                if scope is not None and request.state.turn_conn is not None:
+                    if lease.thread_id:
+                        with suppress(ActorPermissionChanged):
+                            lease.release(request.state.turn_conn, user)
+                        lease.thread_id = None
+                    _release()
+            finally:
+                await queue.put(None)
 
     async def _sse_generator() -> Any:
         producer_task = asyncio.create_task(_produce())
@@ -270,6 +340,8 @@ def reset_chat_thread_context(
         generation = reset_thread_context(
             conn, thread_id=thread_id, tenant_id=user.tenant_id, user_id=user.user_id, user_role=user.role,
         )
+    except ThreadBusy as exc:
+        raise HTTPException(409, "Wait for the current reply before resetting context.") from exc
     except ThreadAccessError as exc:
         raise HTTPException(status_code=404, detail="Thread not found.") from exc
     return {"thread_id": str(thread_id), "context_generation": generation}

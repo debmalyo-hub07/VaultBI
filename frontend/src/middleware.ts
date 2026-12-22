@@ -17,6 +17,6 @@ export function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/", "/features", "/workflow", "/security", "/legal/:path*", "/login", "/signup",
+  matcher: ["/", "/about", "/features", "/workflow", "/security", "/demo", "/legal/:path*", "/login", "/signup",
     "/verify-otp", "/workspace", "/profile", "/admin/:path*"],
 };

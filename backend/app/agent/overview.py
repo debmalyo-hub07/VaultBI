@@ -65,14 +65,17 @@ def build_overview_payload(
         tenant_id=tenant_id,
         statement_timeout_ms=statement_timeout_ms,
     )
-    math_res = compute_deterministic_metrics(cols, raw_rows)
-    chart_rows = sorted(raw_rows[:120], key=lambda row: row[0])
+    # The query already groups by day, currency and (for executives) tier.
+    # Client-side filters must see the same buckets that contributed to the cards.
+    math_res = compute_deterministic_metrics(cols, raw_rows, preview_limit=len(raw_rows))
+    chart_rows = sorted(raw_rows, key=lambda row: row[0])
     distinct_dates = len({row[0] for row in chart_rows})
     vega_spec = build_inline_vega_lite_spec(
         cols,
         chart_rows,
         title="30-Day Payment Volume Overview",
         preferred_chart_type="line" if distinct_dates > 1 else "bar",
+        preview_limit=len(chart_rows),
     )
     return {
         "kpi_cards": math_res.kpi_cards,

@@ -48,11 +48,15 @@ export function VegaChartCard({ spec }: VegaChartCardProps) {
               labelFont: "IBM Plex Sans, sans-serif",
               titleFont: "IBM Plex Sans, sans-serif",
               gridColor: token("--border-subtle"),
-              domainColor: token("--border-strong"),
+              gridOpacity: .62,
+              gridDash: [3, 5],
+              domain: false,
+              tickSize: 3,
               tickColor: token("--border-strong"),
               labelColor: token("--text-secondary"),
               titleColor: token("--text-primary"),
             },
+            axisX: { grid: false },
             legend: { labelColor: token("--text-secondary"), titleColor: token("--text-primary") },
             title: {
               font: "IBM Plex Sans, sans-serif",
@@ -63,6 +67,7 @@ export function VegaChartCard({ spec }: VegaChartCardProps) {
           },
         });
         if (cancelled) embedResult.finalize();
+        else viewContainer.classList.add("chart-content-ready");
       } catch {
         if (!cancelled) {
           setRenderError(true);

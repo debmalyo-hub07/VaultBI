@@ -1,4 +1,5 @@
-onlyBuiltDependencies:
-  - esbuild
-  - "@tailwindcss/oxide"
-  - sharp
+allowBuilds:
+  "@parcel/watcher": true
+  "@tailwindcss/oxide": true
+  esbuild: true
+  sharp: true

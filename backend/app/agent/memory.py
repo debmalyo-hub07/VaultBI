@@ -23,6 +23,45 @@ class ThreadAccessError(Exception):
     """The requested thread does not belong to the caller's current role."""
 
 
+class ThreadBusy(Exception):
+    """A previous turn still owns this conversation."""
+
+
+@dataclass
+class TurnLease:
+    token: uuid.UUID
+    thread_id: uuid.UUID | None
+
+    def acquire(self, conn, user, *, renew=False):
+        condition = ("turn_token = %s AND turn_until > now()" if renew
+                     else "(turn_until IS NULL OR turn_until <= now())")
+        with actor_transaction(conn, user.tenant_id, user.user_id, user.role):
+            params = (self.token, self.thread_id, user.tenant_id, user.user_id, user.role)
+            claimed = conn.execute(
+                """UPDATE agent_core.chat_threads SET turn_token = %s, turn_until = now() + interval '3 minutes'
+                   WHERE thread_id = %s AND tenant_id = %s AND user_id = %s AND access_role = %s AND """ + condition,
+                params + ((self.token,) if renew else ()),
+            ).rowcount
+            if not claimed:
+                if renew:
+                    raise ThreadAccessError("The conversation changed. Please reload it.")
+                if conn.execute(
+                    """SELECT 1 FROM agent_core.chat_threads
+                       WHERE thread_id = %s AND tenant_id = %s AND user_id = %s AND access_role = %s""",
+                    params[1:],
+                ).fetchone():
+                    raise ThreadBusy
+                raise ThreadAccessError("Thread not found.")
+
+    def release(self, conn, user):
+        with actor_transaction(conn, user.tenant_id, user.user_id, user.role):
+            conn.execute(
+                """UPDATE agent_core.chat_threads SET turn_token = NULL, turn_until = NULL
+                   WHERE thread_id = %s AND tenant_id = %s AND user_id = %s AND access_role = %s AND turn_token = %s""",
+                (self.thread_id, user.tenant_id, user.user_id, user.role, self.token),
+            )
+
+
 @dataclass(frozen=True)
 class ThreadMemory:
     thread_id: uuid.UUID
@@ -79,7 +118,7 @@ def readable_context(artifact: dict[str, Any], role: AppRole) -> dict[str, Any]:
 
 def load_thread_memory(
     conn: Any, *, thread_id: uuid.UUID | None, tenant_id: uuid.UUID, user_id: uuid.UUID,
-    user_role: AppRole, initial_title: str,
+    user_role: AppRole, initial_title: str, lease: TurnLease | None = None,
 ) -> ThreadMemory:
     with actor_transaction(conn, tenant_id, user_id, user_role):
         if thread_id is None:
@@ -87,11 +126,13 @@ def load_thread_memory(
             title = (initial_title.strip() or "New Fintech BI Query")[:180]
             conn.execute(
                 """
-                INSERT INTO agent_core.chat_threads (thread_id, tenant_id, user_id, title, access_role)
-                VALUES (%s, %s, %s, %s, %s)
+                INSERT INTO agent_core.chat_threads (thread_id, tenant_id, user_id, title, access_role, turn_token, turn_until)
+                VALUES (%s, %s, %s, %s, %s, %s, CASE WHEN %s THEN now() + interval '3 minutes' END)
                 """,
-                (thread_id, tenant_id, user_id, title, user_role),
+                (thread_id, tenant_id, user_id, title, user_role, lease.token if lease else None, lease is not None),
             )
+            if lease:
+                lease.thread_id = thread_id
             return ThreadMemory(thread_id, 0, {}, [])
 
         row = conn.execute(
@@ -133,11 +174,18 @@ def reset_thread_context(
             UPDATE agent_core.chat_threads
             SET active_artifact = '{}'::jsonb, context_generation = context_generation + 1, updated_at = now()
             WHERE thread_id = %s AND tenant_id = %s AND user_id = %s AND access_role = %s
+              AND (turn_until IS NULL OR turn_until <= now())
             RETURNING context_generation
             """,
             (thread_id, tenant_id, user_id, user_role),
         ).fetchone()
         if row is None:
+            if conn.execute(
+                """SELECT 1 FROM agent_core.chat_threads WHERE thread_id = %s AND tenant_id = %s
+                   AND user_id = %s AND access_role = %s AND turn_until > now()""",
+                (thread_id, tenant_id, user_id, user_role),
+            ).fetchone():
+                raise ThreadBusy
             raise ThreadAccessError("Conversation thread not found for this user and role.")
         return row[0]
 

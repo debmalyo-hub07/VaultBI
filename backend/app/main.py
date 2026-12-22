@@ -2,23 +2,47 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+from contextlib import AsyncExitStack, asynccontextmanager
+
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from psycopg_pool import PoolTimeout
 
+from app.agent.llm_router import PlannerBudget
 from app.api.admin_studio_routes import router as admin_studio_router
 from app.api.auth_routes import router as auth_router
 from app.api.chat_routes import router as chat_router
+from app.api.google_auth_routes import router as google_auth_router
 from app.auth.service import AuthServiceError
 from app.config import get_settings
-from app.db.connection import ActorPermissionChanged, connect_runtime
+from app.db.connection import ActorPermissionChanged, connect_runtime, runtime_pool
+
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    # Each worker owns its clients. Lifespan state is scoped to its event loop.
+    async with AsyncExitStack() as stack:
+        state = {}
+        if url := os.getenv("DATABASE_URL_RUNTIME", "").strip():
+            state["runtime_pool"] = stack.enter_context(runtime_pool(url))
+            state["checkout_slots"] = asyncio.Semaphore(state["runtime_pool"].max_size)
+        settings = get_settings()
+        state["planner_budget"] = PlannerBudget(settings)
+        if settings.llm_mode == "synthetic_pilot" and settings.groq_api_key:
+            state["planner_client"] = await stack.enter_async_context(httpx.AsyncClient())
+        yield state
 
 
 def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(
+        lifespan=_lifespan,
         title="Secure Fintech NL-to-BI Agent API",
         version="0.5.0",
         description="Phase 5 Multi-Portal Auth, Live Telemetry, Admin BI Copilot & Model Training Studio API.",
@@ -32,8 +56,13 @@ def create_app() -> FastAPI:
         expose_headers=["X-Export-SHA256", "Content-Disposition", "x-vercel-ai-ui-message-stream"],
     )
     app.include_router(auth_router)
+    app.include_router(google_auth_router)
     app.include_router(chat_router)
     app.include_router(admin_studio_router)
+
+    @app.exception_handler(PoolTimeout)
+    async def runtime_busy(request: Request, error: PoolTimeout) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": "The database is busy. Please retry shortly."})
 
     @app.exception_handler(ActorPermissionChanged)
     def actor_access_changed(_request: Request, error: ActorPermissionChanged) -> JSONResponse:

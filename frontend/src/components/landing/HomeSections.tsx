@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { ArrowRight, ClipboardCheck, Database, ScanLine, ShieldCheck } from "lucide-react";
+import { SiteScene } from "./SiteScene";
 
 export const WORKFLOW = [
   { name: "Screen the question", detail: "Check the prompt for sensitive payment information before planning starts.", icon: ScanLine },
@@ -11,7 +12,7 @@ export const WORKFLOW = [
 export function HomeSections() {
   return (
     <>
-      <section className="site-workflow">
+      <SiteScene chapter="receipt" className="site-workflow" id="site-workflow">
         <div className="site-wrap site-section site-workflow-grid">
           <div className="site-section-heading site-reveal">
             <h2>From question to receipt</h2>
@@ -24,17 +25,19 @@ export function HomeSections() {
             ))}
           </ol>
         </div>
-      </section>
-      <section className="site-wrap site-section">
-        <div className="site-trust-panel site-reveal">
-          <div className="site-section-heading">
-            <ShieldCheck size={32} aria-hidden />
-            <h2>Access follows the role</h2>
-            <p>Workspace permissions control what can be queried, reviewed, and exported. The pilot runs on synthetic transaction data.</p>
+      </SiteScene>
+      <SiteScene chapter="quiet" className="site-chapter-section">
+        <div className="site-wrap site-section">
+          <div className="site-trust-panel site-reveal">
+            <div className="site-section-heading">
+              <ShieldCheck size={32} aria-hidden />
+              <h2>Access follows the role</h2>
+              <p>Workspace permissions control what can be queried, reviewed, and exported. The pilot runs on synthetic transaction data.</p>
+            </div>
+            <Link href="/security" className="site-button site-secondary">Explore security <ArrowRight size={17} aria-hidden /></Link>
           </div>
-          <Link href="/security" className="site-button site-secondary">Explore security <ArrowRight size={17} aria-hidden /></Link>
         </div>
-      </section>
+      </SiteScene>
     </>
   );
 }

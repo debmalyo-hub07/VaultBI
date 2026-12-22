@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from contextlib import ExitStack
 from dataclasses import replace
-from typing import Any, Iterator
+from typing import Any, AsyncIterator, Callable
 
 import jwt
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.concurrency import contextmanager_in_threadpool
+from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, EmailStr, Field
 
 from app.auth.account_access import (
@@ -17,6 +21,7 @@ from app.auth.account_access import (
 )
 from app.auth.email_otp import EmailDeliveryError, EmailOtpSender, get_email_otp_sender
 from app.auth.rbac import AppRole, get_role_capability
+from app.auth.role_approval import approve_role_change, issue_role_approval
 from app.auth.security import decode_access_token, hmac_sha256_hex
 from app.auth.service import (
     AuthenticatedUser,
@@ -34,7 +39,6 @@ from app.auth.service import (
     resend_email_otp,
     signup_user,
     touch_session,
-    update_user_role,
     verify_email_otp,
 )
 from app.config import Settings, get_settings
@@ -51,9 +55,62 @@ def get_otp_sender_dep(settings: Settings = Depends(get_settings_dep)) -> EmailO
     return get_email_otp_sender(settings)
 
 
-def get_db_conn() -> Iterator[psycopg.Connection]:
-    with connect_runtime() as conn:
-        yield conn
+async def checkout_runtime(
+    request: Request, scope: ExitStack, validate: Callable[[psycopg.Connection], None] | None = None,
+) -> psycopg.Connection:
+    """Wait asynchronously so database borrowers can still run their sync dependencies."""
+    pool = request.state.runtime_pool
+    slots = request.state.checkout_slots
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + pool.timeout
+    try:
+        async with asyncio.timeout_at(deadline):
+            await slots.acquire()
+    except TimeoutError as exc:
+        raise PoolTimeout("Runtime checkout timed out") from exc
+
+    def checkout():
+        with ExitStack() as lease:
+            conn = lease.enter_context(connect_runtime(pool, timeout=max(.001, deadline - loop.time())))
+            if validate is not None:
+                validate(conn)
+            return conn, lease.pop_all()
+
+    def release_late(result):
+        try:
+            if not result.cancelled() and result.exception() is None:
+                result.result()[1].close()
+        finally:
+            slots.release()
+
+    try:
+        pending = loop.run_in_executor(None, checkout)
+    except BaseException:
+        slots.release()
+        raise
+    try:
+        conn, lease = await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        # A disconnect cannot stop an in-flight synchronous checkout.
+        pending.add_done_callback(release_late)
+        raise
+    except BaseException:
+        slots.release()
+        raise
+    scope.callback(loop.call_soon_threadsafe, slots.release)
+    scope.enter_context(lease)
+    return conn
+
+
+async def get_db_conn(request: Request) -> AsyncIterator[psycopg.Connection]:
+    pool = getattr(request.state, "runtime_pool", None)
+    if pool is None:
+        async with contextmanager_in_threadpool(connect_runtime()) as conn:
+            yield conn
+        return
+    async with contextmanager_in_threadpool(ExitStack()) as scope:
+        request.state.db_scope = scope
+        yield await checkout_runtime(request, scope)
 
 
 def _cookie_names(portal: str) -> tuple[str, str, str]:
@@ -179,6 +236,7 @@ def _resolve_portal_user(
         raise HTTPException(status_code=403, detail="Your role changed. Sign in again.")
     if expected_portal == "admin":
         _revoke_user_cookie_session(request, conn, settings)
+        request.state.admin_session_id = session_id
     return user
 
 
@@ -318,9 +376,16 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
-class UpdateRoleRequest(BaseModel):
+class RoleApprovalRequest(BaseModel):
     role: AppRole
-    expected_role: AppRole | None = None
+    expected_role: AppRole
+    password: str = Field(min_length=1, max_length=128)
+
+
+class ApproveRoleChangeRequest(BaseModel):
+    challenge_id: uuid.UUID
+    code: str = Field(pattern=r"^[0-9]{6}$")
+    confirmation: str = Field(max_length=32)
 
 
 class ProfileRequest(BaseModel):
@@ -498,7 +563,7 @@ def logout_endpoint(
 
 @router.get("/auth/me")
 def me_endpoint(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
-    return _user_dict(user)
+    return {**_user_dict(user), "display_name": user.display_name}
 
 
 @router.get("/auth/admin/status")
@@ -588,7 +653,7 @@ def admin_logout_endpoint(
 
 @router.get("/auth/admin/me")
 def admin_me_endpoint(admin_user: AuthenticatedUser = Depends(get_current_admin)) -> dict[str, Any]:
-    return _user_dict(admin_user)
+    return {**_user_dict(admin_user), "display_name": admin_user.display_name}
 
 
 @router.post("/auth/activity")
@@ -742,21 +807,41 @@ def admin_user_dashboard(
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 
+def _role_approval_session(request: Request) -> uuid.UUID:
+    session_id = getattr(request.state, "admin_session_id", None)
+    if session_id is None:
+        raise HTTPException(status_code=401, detail="Sign in to the administrator portal again.")
+    return session_id
+
+
+@router.post("/admin/users/{user_id}/role/approval", status_code=201)
+def admin_request_role_approval(
+    user_id: uuid.UUID,
+    body: RoleApprovalRequest,
+    request: Request,
+    admin_user: AuthenticatedUser = Depends(get_current_admin),
+    conn: psycopg.Connection = Depends(get_db_conn),
+    settings: Settings = Depends(get_settings_dep),
+    sender: EmailOtpSender = Depends(get_otp_sender_dep),
+) -> dict[str, Any]:
+    return issue_role_approval(
+        conn, admin_user, _role_approval_session(request), settings, sender,
+        target_id=user_id, expected_role=body.expected_role, new_role=body.role,
+        password=body.password,
+    )
+
+
 @router.patch("/admin/users/{user_id}/role")
 def admin_update_role(
     user_id: uuid.UUID,
-    body: UpdateRoleRequest,
+    body: ApproveRoleChangeRequest,
+    request: Request,
     admin_user: AuthenticatedUser = Depends(get_current_admin),
     conn: psycopg.Connection = Depends(get_db_conn),
+    settings: Settings = Depends(get_settings_dep),
 ) -> dict[str, Any]:
-    try:
-        updated = update_user_role(
-            conn,
-            target_user_id=user_id,
-            new_role=body.role,
-            admin_user=admin_user,
-            expected_role=body.expected_role,
-        )
-        return {"status": "updated", "user": _user_dict(updated)}
-    except AuthServiceError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    updated = approve_role_change(
+        conn, admin_user, _role_approval_session(request), settings,
+        target_id=user_id, challenge_id=body.challenge_id, code=body.code, confirmation=body.confirmation,
+    )
+    return {"status": "updated", "user": _user_dict(updated)}

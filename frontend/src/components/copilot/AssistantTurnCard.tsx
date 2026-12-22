@@ -44,6 +44,7 @@ export function AssistantTurnCard({
 
   const isStreaming = turn.status === "streaming";
   const hasRows = Boolean(turn.visualization?.rows?.length);
+  const narration = turn.content || (turn.status === "error" ? turn.safetyGate?.reason : undefined);
 
   return (
     <motion.div
@@ -93,9 +94,9 @@ export function AssistantTurnCard({
       )}
 
       {/* Streamed Analyst Narration */}
-      {turn.content && turn.status !== "blocked" && (
+      {narration && turn.status !== "blocked" && (
         <div className="text-sm leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
-          {turn.content}
+          {narration}
           {isStreaming && (
             <span className="ml-1 inline-block h-4 w-1.5 rounded-xs bg-[var(--accent-primary)] align-middle motion-safe:animate-pulse" aria-hidden />
           )}

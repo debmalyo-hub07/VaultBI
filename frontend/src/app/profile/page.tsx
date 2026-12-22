@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import { AccountProfile } from "@/components/auth/AccountProfile";
 import { BackendReconnectCard } from "@/components/auth/BackendReconnectCard";
 import { redirectActivePortal, resolvePortalSession } from "@/lib/server-session";
+import "@/components/auth/profile.css";
 
 export default async function ProfilePage() {
   await redirectActivePortal("admin");

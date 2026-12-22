@@ -35,7 +35,8 @@ GOLDEN_EXAMPLES: tuple[GoldenSqlExample, ...] = (
             "SUM(gross_amount_minor) AS gpv_minor, MAX(minor_unit_exponent) AS minor_unit_exponent, "
             "ROUND(SUM(gross_amount_usd), 2) AS gpv_usd "
             "FROM bi_views.v_bi_txn_summary "
-            "WHERE status = 'settled' AND posted_at >= CURRENT_DATE - INTERVAL '30 days' "
+            "WHERE status = 'settled' AND txn_type IN ('capture', 'sale') "
+            "AND effective_date BETWEEN CURRENT_DATE - 29 AND CURRENT_DATE "
             "GROUP BY currency ORDER BY gpv_usd DESC NULLS LAST LIMIT 50"
         ),
         tags_text="gpv volume revenue currency settled transactions",
@@ -48,11 +49,11 @@ GOLDEN_EXAMPLES: tuple[GoldenSqlExample, ...] = (
         allowed_roles=("admin", "finance_analyst", "compliance_officer"),
         sql_template=(
             "SELECT payment_method, COALESCE(card_brand, 'non_card') AS card_brand, "
-            "COUNT(*) AS total_auths, "
-            "COUNT(*) FILTER (WHERE auth_status = 'approved') AS approved_auths, "
-            "ROUND(100.0 * COUNT(*) FILTER (WHERE auth_status = 'approved') / NULLIF(COUNT(*), 0), 2) AS approval_rate_pct "
+            "COUNT(DISTINCT intent_id) AS total_auths, "
+            "COUNT(DISTINCT intent_id) FILTER (WHERE auth_status = 'approved') AS approved_auths, "
+            "ROUND(100.0 * COUNT(DISTINCT intent_id) FILTER (WHERE auth_status = 'approved') / NULLIF(COUNT(DISTINCT intent_id), 0), 2) AS approval_rate_pct "
             "FROM bi_views.v_bi_txn_summary "
-            "WHERE posted_at >= CURRENT_DATE - INTERVAL '30 days' "
+            "WHERE posted_at >= CURRENT_DATE - 29 AND posted_at < CURRENT_DATE + 1 "
             "GROUP BY payment_method, COALESCE(card_brand, 'non_card') "
             "ORDER BY total_auths DESC LIMIT 50"
         ),
@@ -67,9 +68,10 @@ GOLDEN_EXAMPLES: tuple[GoldenSqlExample, ...] = (
         sql_template=(
             "SELECT merchant_code, legal_name, payout_currency, MAX(minor_unit_exponent) AS minor_unit_exponent, "
             "SUM(gross_minor) AS gross_minor, SUM(fees_minor) AS fees_minor, "
-            "SUM(net_payout_minor) AS net_payout_minor "
+            "SUM(refunds_minor) AS refunds_minor, SUM(chargebacks_minor) AS chargebacks_minor, "
+            "SUM(reserve_hold_minor) AS reserve_hold_minor, SUM(net_payout_minor) AS net_payout_minor "
             "FROM bi_views.v_bi_settlement_batches "
-            "WHERE posted_at >= CURRENT_DATE - INTERVAL '30 days' "
+            "WHERE settlement_date BETWEEN CURRENT_DATE - 29 AND CURRENT_DATE "
             "GROUP BY merchant_code, legal_name, payout_currency "
             "ORDER BY net_payout_minor DESC LIMIT 25"
         ),
@@ -80,13 +82,13 @@ GOLDEN_EXAMPLES: tuple[GoldenSqlExample, ...] = (
         title="Visa VAMP dispute and fraud exposure with CE3 eligibility",
         question_pattern="visa vamp disputes chargeback fraud tc40 tc15 reason code ce3 eligible merchants",
         target_view="bi_views.v_bi_vamp_disputes",
-        allowed_roles=("admin", "finance_analyst", "compliance_officer"),
+        allowed_roles=("admin", "compliance_officer"),
         sql_template=(
             "SELECT merchant_code, legal_name, record_type, reason_code, ce3_eligible, "
             "currency, MAX(minor_unit_exponent) AS minor_unit_exponent, "
             "COUNT(*) AS dispute_count, SUM(disputed_amount_minor) AS disputed_minor "
             "FROM bi_views.v_bi_vamp_disputes "
-            "WHERE posted_at >= CURRENT_DATE - INTERVAL '90 days' "
+            "WHERE posted_at >= CURRENT_DATE - 89 AND posted_at < CURRENT_DATE + 1 "
             "GROUP BY merchant_code, legal_name, record_type, reason_code, ce3_eligible, currency "
             "ORDER BY dispute_count DESC LIMIT 50"
         ),
@@ -100,11 +102,12 @@ GOLDEN_EXAMPLES: tuple[GoldenSqlExample, ...] = (
         allowed_roles=("admin", "compliance_officer"),
         sql_template=(
             "SELECT merchant_code, legal_name, mcc_category_group, aml_typology, "
-            "COUNT(*) AS signal_count, MAX(risk_score) AS peak_risk_score, "
-            "COUNT(*) FILTER (WHERE sanctions_match_flag) AS sanctions_hits "
+            "COUNT(DISTINCT signal_id) AS signal_count, MAX(risk_score) AS peak_risk_score, "
+            "COUNT(DISTINCT signal_id) FILTER (WHERE aml_alert_flag) AS aml_alert_count, "
+            "COUNT(DISTINCT signal_id) FILTER (WHERE sanctions_match_flag) AS sanctions_hits "
             "FROM bi_views.v_bi_compliance_risk "
             "WHERE (aml_alert_flag = true OR sanctions_match_flag = true OR mcc_is_high_risk = true) "
-            "AND posted_at >= CURRENT_DATE - INTERVAL '30 days' "
+            "AND posted_at >= CURRENT_DATE - 29 AND posted_at < CURRENT_DATE + 1 "
             "GROUP BY merchant_code, legal_name, mcc_category_group, aml_typology "
             "ORDER BY peak_risk_score DESC, signal_count DESC LIMIT 50"
         ),
@@ -115,15 +118,16 @@ GOLDEN_EXAMPLES: tuple[GoldenSqlExample, ...] = (
         title="Executive k-anonymous daily KPI summary by currency and tier",
         question_pattern="executive daily kpi gpv net revenue refunds approval rate by merchant tier currency",
         target_view="bi_views.v_bi_exec_kpis",
-        allowed_roles=("admin", "finance_analyst", "compliance_officer", "executive_viewer"),
+        allowed_roles=("admin", "executive_viewer"),
         sql_template=(
             "SELECT kpi_date, currency, merchant_tier, "
-            "SUM(distinct_merchants) AS distinct_merchants, "
+            "MAX(distinct_merchants) AS distinct_merchants, MAX(minor_unit_exponent) AS minor_unit_exponent, "
             "SUM(settled_txn_count) AS settled_txn_count, "
             "SUM(gpv_minor) AS gpv_minor, SUM(net_revenue_minor) AS net_revenue_minor, "
+            "SUM(refund_minor) AS refund_minor, "
             "ROUND(100.0 * SUM(approved_auth_count) / NULLIF(SUM(total_auth_count), 0), 2) AS approval_rate_pct "
             "FROM bi_views.v_bi_exec_kpis "
-            "WHERE posted_at >= CURRENT_DATE - INTERVAL '30 days' "
+            "WHERE kpi_date BETWEEN CURRENT_DATE - 29 AND CURRENT_DATE "
             "GROUP BY kpi_date, currency, merchant_tier "
             "ORDER BY kpi_date DESC, gpv_minor DESC LIMIT 100"
         ),
@@ -137,11 +141,12 @@ GOLDEN_EXAMPLES: tuple[GoldenSqlExample, ...] = (
         allowed_roles=("admin", "finance_analyst", "compliance_officer"),
         sql_template=(
             "SELECT effective_date AS kpi_date, currency, MAX(minor_unit_exponent) AS minor_unit_exponent, "
-            "COUNT(*) AS settled_txns, SUM(gross_amount_minor) AS gpv_minor, "
-            "ROUND(SUM(gross_amount_usd), 2) AS gross_amount_usd, "
-            "ROUND(100.0 * COUNT(*) FILTER (WHERE auth_status = 'approved') / NULLIF(COUNT(*), 0), 2) AS approval_rate_pct "
+            "COUNT(*) FILTER (WHERE status = 'settled' AND txn_type IN ('capture', 'sale')) AS settled_txns, "
+            "SUM(gross_amount_minor) FILTER (WHERE status = 'settled' AND txn_type IN ('capture', 'sale')) AS gpv_minor, "
+            "ROUND(SUM(gross_amount_usd) FILTER (WHERE status = 'settled' AND txn_type IN ('capture', 'sale')), 2) AS gross_amount_usd, "
+            "ROUND(100.0 * COUNT(DISTINCT intent_id) FILTER (WHERE auth_status = 'approved') / NULLIF(COUNT(DISTINCT intent_id), 0), 2) AS approval_rate_pct "
             "FROM bi_views.v_bi_txn_summary "
-            "WHERE posted_at >= CURRENT_DATE - INTERVAL '30 days' "
+            "WHERE effective_date BETWEEN CURRENT_DATE - 29 AND CURRENT_DATE "
             "GROUP BY effective_date, currency ORDER BY effective_date ASC LIMIT 120"
         ),
         tags_text="daily trend time series chart gpv approval rate 30 days",
@@ -156,7 +161,7 @@ GOLDEN_EXAMPLES: tuple[GoldenSqlExample, ...] = (
             "SELECT COALESCE(decline_reason_code, 'approved') AS outcome, three_ds_status, card_brand, "
             "COUNT(*) AS txn_count, ROUND(SUM(gross_amount_usd), 2) AS volume_usd "
             "FROM bi_views.v_bi_txn_summary "
-            "WHERE posted_at >= CURRENT_DATE - INTERVAL '30 days' "
+            "WHERE posted_at >= CURRENT_DATE - 29 AND posted_at < CURRENT_DATE + 1 "
             "GROUP BY COALESCE(decline_reason_code, 'approved'), three_ds_status, card_brand "
             "ORDER BY txn_count DESC LIMIT 50"
         ),
@@ -172,7 +177,7 @@ GOLDEN_EXAMPLES: tuple[GoldenSqlExample, ...] = (
             "SELECT account_type, currency, MAX(minor_unit_exponent) AS minor_unit_exponent, "
             "COUNT(*) AS posting_count, SUM(signed_amount_minor) AS net_balance_minor "
             "FROM bi_views.v_bi_ledger_postings "
-            "WHERE posted_at >= CURRENT_DATE - INTERVAL '30 days' "
+            "WHERE posted_at >= CURRENT_DATE - 29 AND posted_at < CURRENT_DATE + 1 "
             "GROUP BY account_type, currency ORDER BY account_type ASC, currency ASC LIMIT 50"
         ),
         tags_text="ledger balance double entry account type payable revenue clearing",
@@ -185,10 +190,10 @@ GOLDEN_EXAMPLES: tuple[GoldenSqlExample, ...] = (
         allowed_roles=("admin", "compliance_officer"),
         sql_template=(
             "SELECT merchant_code, legal_name, ip_country, card_bin_country, "
-            "COUNT(*) AS signal_count, MAX(velocity_1h_count) AS peak_velocity_1h, "
+            "COUNT(DISTINCT signal_id) AS signal_count, MAX(velocity_1h_count) AS peak_velocity_1h, "
             "MAX(risk_score) AS max_risk_score "
             "FROM bi_views.v_bi_compliance_risk "
-            "WHERE posted_at >= CURRENT_DATE - INTERVAL '30 days' "
+            "WHERE posted_at >= CURRENT_DATE - 29 AND posted_at < CURRENT_DATE + 1 "
             "AND (ip_country <> card_bin_country OR velocity_1h_count >= 5) "
             "GROUP BY merchant_code, legal_name, ip_country, card_bin_country "
             "ORDER BY max_risk_score DESC, signal_count DESC LIMIT 50"
@@ -251,7 +256,7 @@ def retrieve_golden_examples(
         with actor_transaction(conn, tenant_id, user_id, role):
             rows = conn.execute(
                 """
-                SELECT slug, title, question_pattern, target_view, allowed_roles, sql_template, tags_text
+                SELECT slug, title, question_pattern, target_view, allowed_roles, sql_template, tags_text, is_builtin
                 FROM agent_core.golden_sql_examples
                 WHERE %s = ANY(allowed_roles)
                   AND target_view = ANY(%s::text[])
@@ -265,6 +270,8 @@ def retrieve_golden_examples(
                 (role, list(allowed_views), question, question.strip(), question, limit),
             ).fetchall()
         if rows:
+            # Existing tenants may still have an earlier revision of a built-in example.
+            builtin_sql = {example.slug: example.sql_template for example in GOLDEN_EXAMPLES}
             return [
                 GoldenSqlExample(
                     slug=r[0],
@@ -272,20 +279,22 @@ def retrieve_golden_examples(
                     question_pattern=r[2],
                     target_view=r[3],
                     allowed_roles=tuple(r[4]),
-                    sql_template=r[5],
+                    sql_template=builtin_sql.get(r[0], r[5]) if r[7] else r[5],
                     tags_text=r[6],
                 )
                 for r in rows
             ]
 
     # Deterministic keyword fallback when DB table isn't seeded or query has sparse stopwords
-    tokens = {tok.lower() for tok in question.split() if len(tok) > 2}
+    tokens = {tok.lower().strip(".,?!") for tok in question.split() if len(tok) > 2}
+    tokens -= {"the", "for", "and", "show", "with", "last", "days", "from", "what", "this"}
     scored: list[tuple[int, GoldenSqlExample]] = []
     for ex in GOLDEN_EXAMPLES:
         if role not in ex.allowed_roles or ex.target_view not in allowed_views:
             continue
         hay = f"{ex.title} {ex.question_pattern} {ex.tags_text}".lower()
-        score = sum(1 for t in tokens if t in hay)
-        scored.append((score, ex))
+        score = len(tokens.intersection(hay.split()))
+        if score:
+            scored.append((score, ex))
     scored.sort(key=lambda item: (-item[0], item[1].slug))
     return [item[1] for item in scored[:limit]]

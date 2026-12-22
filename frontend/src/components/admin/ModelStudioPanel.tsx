@@ -64,7 +64,7 @@ export function ModelStudioPanel() {
   const [targetView, setTargetView] = useState("bi_views.v_bi_txn_summary");
   const [allowedRoles, setAllowedRoles] = useState<string[]>(["admin", "finance_analyst"]);
   const [sqlTemplate, setSqlTemplate] = useState(
-    "SELECT currency, COUNT(*) AS txns, SUM(gross_amount_minor) AS gpv_minor\nFROM bi_views.v_bi_txn_summary\nWHERE posted_at >= CURRENT_DATE - INTERVAL '30 days'\nGROUP BY currency\nORDER BY gpv_minor DESC LIMIT 50",
+    "SELECT currency, COUNT(*) AS settled_txns, SUM(gross_amount_minor) AS gpv_minor, MAX(minor_unit_exponent) AS minor_unit_exponent\nFROM bi_views.v_bi_txn_summary\nWHERE effective_date BETWEEN CURRENT_DATE - 29 AND CURRENT_DATE\n  AND status = 'settled' AND txn_type IN ('capture', 'sale')\nGROUP BY currency\nORDER BY currency LIMIT 50",
   );
   const [tagsText, setTagsText] = useState("");
   const [savingSql, setSavingSql] = useState(false);

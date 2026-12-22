@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ProductIntro } from "@/components/landing/ProductIntro";
+import { SiteScene } from "@/components/landing/SiteScene";
 
 const DOCUMENTS = {
   terms: {
@@ -62,25 +63,38 @@ export async function generateMetadata({ params }: { params: Promise<{ document:
 export default async function LegalPage({ params }: { params: Promise<{ document: string }> }) {
   const { document } = await params;
   const doc = getDocument(document);
+  const sections = doc.sections.map((section) => ({
+    ...section, id: section.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""),
+  }));
   return (
     <>
-      <ProductIntro title={doc.title} description={doc.description} />
-      <div className="site-wrap site-section site-legal-layout">
-        <nav aria-label="Legal documents" className="site-legal-nav">
-          {LEGAL_LINKS.map(({ name, label }) => (
-            <Link key={name} href={`/legal/${name}`} aria-current={document === name ? "page" : undefined}>{label}</Link>
-          ))}
-        </nav>
-        <article className="site-legal-copy">
-          {doc.sections.map(({ title, body }) => <section key={title}><h2>{title}</h2><p>{body}</p></section>)}
-          {document === "copyright" && (
-            <table className="site-license-table" aria-label="Selected dependency licenses">
-              <thead><tr><th scope="col">Component</th><th scope="col">License</th></tr></thead>
-              <tbody>{LICENSES.map(([component, license]) => <tr key={component}><th scope="row">{component}</th><td>{license}</td></tr>)}</tbody>
-            </table>
-          )}
-        </article>
-      </div>
+      <ProductIntro title={doc.title} description={doc.description} chapter="quiet" />
+      <div className="site-policy-progress" data-policy-progress aria-hidden="true"><span /></div>
+      <SiteScene chapter="quiet">
+        <div className="site-wrap site-section site-legal-layout">
+          <aside className="site-legal-rail">
+            <nav aria-label="On this page" className="site-legal-nav" data-policy-toc>
+              <p className="site-sample-label">On this page</p>
+              {sections.map(({ id, title }) => <a key={id} href={`#${id}`}>{title}</a>)}
+            </nav>
+            <nav aria-label="Legal documents" className="site-legal-nav">
+              <p className="site-sample-label">Legal</p>
+              {LEGAL_LINKS.map(({ name, label }) => (
+                <Link key={name} href={`/legal/${name}`} aria-current={document === name ? "page" : undefined}>{label}</Link>
+              ))}
+            </nav>
+          </aside>
+          <article className="site-legal-copy" data-policy-copy>
+            {sections.map(({ id, title, body }) => <section key={id} id={id} tabIndex={-1}><h2>{title}</h2><p>{body}</p></section>)}
+            {document === "copyright" && (
+              <table className="site-license-table" aria-label="Selected dependency licenses">
+                <thead><tr><th scope="col">Component</th><th scope="col">License</th></tr></thead>
+                <tbody>{LICENSES.map(([component, license]) => <tr key={component}><th scope="row">{component}</th><td>{license}</td></tr>)}</tbody>
+              </table>
+            )}
+          </article>
+        </div>
+      </SiteScene>
     </>
   );
 }

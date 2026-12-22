@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Loader2 } from "lucide-react";
 import { AuthPortalShell } from "@/components/auth/AuthPortalShell";
+import { GoogleContinue } from "@/components/auth/GoogleContinue";
 import { PasswordField } from "@/components/auth/PasswordField";
 import { ApiClientError, fetchSession, signupAccount } from "@/lib/api-client";
 
@@ -117,6 +118,7 @@ export default function SignupPage() {
           {" · "}<Link href="/legal/privacy" className="underline">Privacy &amp; cookies</Link>
         </p>
       </form>
+      <GoogleContinue intent="signup" />
     </AuthPortalShell>
   );
 }

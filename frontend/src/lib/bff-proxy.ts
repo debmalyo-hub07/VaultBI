@@ -46,6 +46,10 @@ async function requestWithSession(
   if (upstream.status !== 401 || !renew) return { upstream, rotatedCookies: [] };
 
   const renewed = await refreshBackendSession(headers.get("cookie"), portal);
+  if (renewed.status >= 500) {
+    await upstream.body?.cancel();
+    return { upstream: Response.json({ detail: "Backend service unavailable" }, { status: 502 }), rotatedCookies: [] };
+  }
   const name = portal === "admin" ? "admin_access_token" : "access_token";
   const access = renewed.cookies.find((cookie) => cookie.startsWith(`${name}=`));
   if (!access) return { upstream, rotatedCookies: [] };
@@ -75,25 +79,34 @@ export async function forwardBackendRequest(
       (portal === "admin" && namespace === "auth" && authPortal !== "admin")) {
     return requestDenied();
   }
-  const targetUrl = `${FASTAPI_INTERNAL_URL}/api/v1/${pathSegments.join("/")}${req.nextUrl.search}`;
-
+  const googleAuth = portal === "user" && namespace === "auth" && authPortal === "google";
+  const googleCallback = googleAuth && authAction === "callback" && pathSegments.length === 3 && req.method === "GET";
+  if (googleAuth && authAction === "callback" && !googleCallback) return requestDenied();
+  const search = googleCallback ? "" : req.nextUrl.search;
+  const targetUrl = `${FASTAPI_INTERNAL_URL}/api/v1/${pathSegments.join("/")}${search}`;
   const forwardHeaders = new Headers({ "X-VaultBI-Portal": portal });
-  const cookieHeader = sessionCookies(req.headers.get("cookie"));
-  const contentType = req.headers.get("content-type");
+  const rawCookies = req.headers.get("cookie");
+  const googleCookies = googleAuth ? (rawCookies ?? "").split(/;\s*/)
+    .filter((value) => /^vaultbi_google_(oauth|password)=[A-Za-z0-9_.-]+$/.test(value)) : [];
+  const cookieHeader = [sessionCookies(rawCookies), ...googleCookies].filter(Boolean).join("; ");
+  const contentType = googleCallback ? "application/json" : req.headers.get("content-type");
   const accept = req.headers.get("accept");
 
   if (cookieHeader) forwardHeaders.set("cookie", cookieHeader);
   if (contentType) forwardHeaders.set("content-type", contentType);
   if (accept) forwardHeaders.set("accept", accept);
 
-  const method = req.method.toUpperCase();
-  const body = method === "GET" || method === "HEAD" ? undefined : await req.arrayBuffer();
+  const method = googleCallback ? "POST" : req.method.toUpperCase();
+  const body = googleCallback
+    ? JSON.stringify(Object.fromEntries(["code", "state", "error"].map((key) => [key, req.nextUrl.searchParams.get(key) ?? ""])))
+    : method === "GET" || method === "HEAD" ? undefined : await req.arrayBuffer();
 
   try {
     const { upstream, rotatedCookies } = await requestWithSession(
-      targetUrl, { method, body, signal: req.signal }, forwardHeaders, portal,
+      targetUrl, { method, body, signal: req.signal, redirect: googleCallback ? "manual" : undefined }, forwardHeaders, portal,
       ["chat", "bi", "admin"].includes(namespace) || (namespace === "auth" &&
-        ["activity", "profile"].includes(authPortal === "admin" ? authAction : authPortal)),
+        (["activity", "profile"].includes(authPortal === "admin" ? authAction : authPortal) ||
+          (googleAuth && ["account", "start", "password"].includes(authAction)))),
     );
 
     const outHeaders = new Headers();
@@ -108,6 +121,16 @@ export async function forwardBackendRequest(
       if (val) outHeaders.set(key, val);
     }
     outHeaders.set("Cache-Control", "private, no-store");
+    if (googleCallback) {
+      outHeaders.set("Referrer-Policy", "no-referrer");
+      if (upstream.status === 303) {
+        const location = upstream.headers.get("location") ?? "";
+        if (!/^\/(workspace|profile|(?:login|signup|profile)\?google=(?:account|failed|linked))$/.test(location)) {
+          return requestDenied();
+        }
+        outHeaders.set("Location", location);
+      }
+    }
 
     const setCookies =
       typeof upstream.headers.getSetCookie === "function"

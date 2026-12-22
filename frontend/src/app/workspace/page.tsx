@@ -2,6 +2,8 @@ import { redirect } from "next/navigation";
 import { BackendReconnectCard } from "@/components/auth/BackendReconnectCard";
 import { WorkspaceShell } from "@/components/layout/WorkspaceShell";
 import { redirectActivePortal, resolvePortalSession } from "@/lib/server-session";
+import "@/components/layout/finance-workspace.css";
+import "@/components/auth/account-link.css";
 
 export const dynamic = "force-dynamic";
 
@@ -21,6 +23,8 @@ export default async function WorkspacePage() {
   return (
     <WorkspaceShell
       username={session.user.username}
+      displayName={session.user.display_name}
+      role={session.user.role}
       capabilities={session.capabilities}
       apiBase="/api/proxy"
     />
