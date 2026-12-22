@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   BookOpen,
@@ -26,9 +26,6 @@ import {
   triggerAdminSync,
 } from "@/lib/api-client";
 import type {
-  GoldenSqlRecord,
-  ModelCapabilitiesPayload,
-  ModelMemoryThread,
   ProviderHealth,
 } from "@/lib/types";
 import { StudioCoaching } from "./StudioCoaching";
@@ -44,13 +41,46 @@ const HEALTH_LABELS: Record<ProviderHealth["state"], string> = {
   degraded: "Degraded",
 };
 
+// Independent reads keep one unavailable panel from hiding the other two.
+function useStudioData<T>(fetchData: (query: string) => Promise<T>, fallback: string) {
+  const [data, setData] = useState<T>();
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const latest = useRef(0);
+  const refresh = useCallback(async (query = "") => {
+    const id = ++latest.current;
+    setLoading(true);
+    setError(null);
+    try {
+      const next = await fetchData(query);
+      if (id === latest.current) setData(next);
+    } catch (err) {
+      if (id !== latest.current) return;
+      setData(undefined);
+      setError(err instanceof ApiClientError ? err.message : fallback);
+    } finally {
+      if (id === latest.current) setLoading(false);
+    }
+  }, [fetchData, fallback]);
+
+  useEffect(() => {
+    void refresh();
+    return () => { latest.current++; };
+  }, [refresh]);
+  return { data, setData, loading, error, refresh };
+}
+
 export function ModelStudioPanel() {
   const [tab, setTab] = useState<StudioTab>("coaching");
-  const [capabilities, setCapabilities] = useState<ModelCapabilitiesPayload | null>(null);
-  const [examples, setExamples] = useState<GoldenSqlRecord[]>([]);
-  const [memoryThreads, setMemoryThreads] = useState<ModelMemoryThread[]>([]);
+  const catalog = useStudioData(fetchAdminModelCapabilities, "Unable to load provider settings.");
+  const planning = useStudioData(fetchGoldenSqlExamples, "Unable to load planning examples.");
+  const memory = useStudioData(fetchAdminModelMemory, "Unable to load context activity.");
+  const capabilities = catalog.data;
+  const examples = planning.data ?? [];
+  const memoryThreads = memory.data ?? [];
   const [searchQ, setSearchQ] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [deleting, setDeleting] = useState(false);
+  const [checkError, setCheckError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [checkingProvider, setCheckingProvider] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -69,37 +99,33 @@ export function ModelStudioPanel() {
   const [tagsText, setTagsText] = useState("");
   const [savingSql, setSavingSql] = useState(false);
 
-  const loadAll = useCallback(async (q = "") => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [caps, exList, mem] = await Promise.all([
-        fetchAdminModelCapabilities(),
-        fetchGoldenSqlExamples(q),
-        fetchAdminModelMemory(),
-      ]);
-      setCapabilities(caps);
-      setExamples(exList);
-      setMemoryThreads(mem);
-    } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : "Failed to load Model Studio.");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const editing = savingSql || syncing || deleting;
+  const loading = tab === "training" ? planning.loading : tab === "memory" ? memory.loading : catalog.loading;
+  const panelError = tab === "training" ? error || planning.error || catalog.error
+    : tab === "memory" ? memory.error : tab === "capabilities" ? checkError || catalog.error : null;
 
-  useEffect(() => {
-    void loadAll("");
-  }, [loadAll]);
+  function refreshPanel() {
+    if (tab === "training") {
+      setError(null);
+      setFeedback(null);
+      void planning.refresh(searchQ);
+      if (!capabilities) void catalog.refresh();
+    } else if (tab === "memory") {
+      void memory.refresh();
+    } else {
+      setCheckError(null);
+      void catalog.refresh();
+    }
+  }
 
   const handleProviderCheck = async () => {
     setCheckingProvider(true);
-    setError(null);
+    setCheckError(null);
     try {
       const health = await runProviderCheck();
-      setCapabilities((current) => current && { ...current, llm_runtime: { ...current.llm_runtime, health } });
+      catalog.setData((current) => current && { ...current, llm_runtime: { ...current.llm_runtime, health } });
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : "Unable to check the model provider.");
+      setCheckError(err instanceof ApiClientError ? err.message : "Unable to check the model provider.");
     } finally {
       setCheckingProvider(false);
     }
@@ -107,6 +133,7 @@ export function ModelStudioPanel() {
 
   const handleSaveGoldenSql = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (editing || planning.loading || !allowedRoles.length || !capabilities) return;
     setSavingSql(true);
     setError(null);
     setFeedback(null);
@@ -122,7 +149,7 @@ export function ModelStudioPanel() {
       });
       setFeedback(`Saved validated planning example "${slug.trim().toLowerCase()}".`);
       setShowEditor(false);
-      await loadAll(searchQ);
+      await planning.refresh(searchQ);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to save planning example.");
     } finally {
@@ -134,11 +161,14 @@ export function ModelStudioPanel() {
     setError(null);
     setFeedback(null);
     try {
+      setDeleting(true);
       await deleteGoldenSqlExample(targetSlug);
-      setExamples((prev) => prev.filter((item) => item.slug !== targetSlug));
+      planning.setData((prev) => prev?.filter((item) => item.slug !== targetSlug));
       setFeedback(`Removed planning example "${targetSlug}".`);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to delete example.");
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -149,7 +179,7 @@ export function ModelStudioPanel() {
     try {
       const res = await triggerAdminSync();
       setFeedback(`Refreshed ${res.golden_examples_synced} built-in SQL examples.`);
-      await loadAll(searchQ);
+      await planning.refresh(searchQ);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Sync failed.");
     } finally {
@@ -176,7 +206,7 @@ export function ModelStudioPanel() {
           <button
             type="button"
             onClick={() => void handleSync()}
-            disabled={syncing}
+            disabled={editing || loading}
             className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--border-strong)] disabled:opacity-60 cursor-pointer"
           >
             <Database className={`h-3.5 w-3.5 ${syncing ? "motion-safe:animate-pulse" : ""}`} />
@@ -185,7 +215,8 @@ export function ModelStudioPanel() {
           )}
           <button
             type="button"
-            onClick={() => void loadAll(searchQ)}
+            onClick={refreshPanel}
+            disabled={loading || editing || checkingProvider}
             className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--border-strong)] cursor-pointer"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "motion-safe:animate-spin" : ""}`} />
@@ -228,12 +259,12 @@ export function ModelStudioPanel() {
         })}
       </div>
 
-      {error && tab !== "coaching" && tab !== "sources" && (
+      {panelError && (
         <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-[var(--accent-danger)]">
-          {error}
+          {panelError}
         </div>
       )}
-      {feedback && (
+      {tab === "training" && feedback && (
         <div role="status" className="status-success flex items-center gap-2 rounded-xl p-3 text-xs">
           <CheckCircle2 className="h-4 w-4 shrink-0" />
           <span>{feedback}</span>
@@ -256,18 +287,21 @@ export function ModelStudioPanel() {
                 <Search className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                 <input
                   type="text"
+                  aria-label="Search planning examples"
+                  disabled={editing}
                   value={searchQ}
                   onChange={(e) => setSearchQ(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") void loadAll(searchQ);
+                    if (e.key === "Enter") refreshPanel();
                   }}
-                placeholder="Search planning examples…"
+                  placeholder="Search planning examples…"
                   className="w-full bg-transparent text-xs outline-none"
                 />
               </div>
 
               <button
                 type="button"
+                disabled={editing || !capabilities}
                 onClick={() => setShowEditor((v) => !v)}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-primary)] px-3.5 py-2 text-xs font-semibold text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] cursor-pointer"
               >
@@ -312,6 +346,7 @@ export function ModelStudioPanel() {
                     className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-xs outline-none focus:border-[var(--accent-primary)]"
                   />
                   <select
+                    aria-label="Target view"
                     value={targetView}
                     onChange={(e) => setTargetView(e.target.value)}
                     className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-xs outline-none"
@@ -330,6 +365,7 @@ export function ModelStudioPanel() {
                     <button
                       key={r}
                       type="button"
+                      aria-pressed={allowedRoles.includes(r)}
                       onClick={() => toggleRole(r)}
                       className={`rounded-lg border px-2.5 py-1 font-mono text-[11px] cursor-pointer ${
                         allowedRoles.includes(r)
@@ -345,6 +381,7 @@ export function ModelStudioPanel() {
                 <textarea
                   required
                   rows={4}
+                  aria-label="SQL template"
                   value={sqlTemplate}
                   onChange={(e) => setSqlTemplate(e.target.value)}
                   className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-code)] p-3 font-mono text-xs outline-none focus:border-[var(--accent-primary)]"
@@ -360,7 +397,7 @@ export function ModelStudioPanel() {
                   />
                   <button
                     type="submit"
-                    disabled={savingSql}
+                    disabled={editing || planning.loading || !allowedRoles.length || !capabilities}
                     className="rounded-xl bg-[var(--accent-primary)] px-4 py-2 text-xs font-semibold text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] disabled:opacity-60 cursor-pointer"
                   >
                     {savingSql ? "Validating & Saving..." : "Save Golden SQL"}
@@ -370,6 +407,8 @@ export function ModelStudioPanel() {
             )}
 
             <div className="grid grid-cols-1 gap-3">
+              {planning.loading && <p role="status">Loading planning examples…</p>}
+              {!planning.loading && !planning.error && examples.length === 0 && <p>No planning examples found.</p>}
               {examples.map((ex) => (
                 <div
                   key={ex.example_id}
@@ -396,6 +435,7 @@ export function ModelStudioPanel() {
                       ) : (
                         <button
                           type="button"
+                          disabled={editing || planning.loading}
                           onClick={() => void handleDeleteGolden(ex.slug)}
                           aria-label={`Delete ${ex.slug}`}
                           className="ml-1 rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-[var(--accent-danger)] cursor-pointer"
@@ -424,7 +464,7 @@ export function ModelStudioPanel() {
             className="space-y-3"
           >
             <p className="text-sm text-[var(--text-secondary)]">Recent conversation activity for this workspace. Counts and status reflect each thread’s current context generation.</p>
-            {loading && !memoryThreads.length ? (
+            {memory.error ? null : memory.loading && !memoryThreads.length ? (
               <p role="status" className="text-xs text-[var(--text-muted)]">Loading context activity…</p>
             ) : memoryThreads.length === 0 ? (
               <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-6 text-center text-xs text-[var(--text-muted)]">
@@ -463,25 +503,25 @@ export function ModelStudioPanel() {
                 <div className="text-[11px] uppercase text-[var(--text-muted)]">Default planning model</div>
                 <div className="mt-1 font-mono text-sm font-bold">{capabilities.llm_runtime.health.model}</div>
                 <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">
-                  Synthetic pilot · {capabilities.llm_runtime.timeout_seconds}s timeout
+                  {capabilities.llm_runtime.health.configured ? "Synthetic pilot" : "Pilot unavailable"} · {capabilities.llm_runtime.timeout_seconds}s timeout
                 </div>
               </div>
               <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
                 <div className="text-[11px] uppercase text-[var(--text-muted)]">Default model check</div>
                 <p className="mt-1 text-xs text-[var(--text-muted)]">Checks the structured plan and target view for a fixed synthetic finance question.</p>
                 <div aria-live="polite" className="mt-1 space-y-1 text-xs">
-                  <div className="font-semibold">{HEALTH_LABELS[capabilities.llm_runtime.health.state]}</div>
-                  {capabilities.llm_runtime.health.checked_at && (
+                  <div className="font-semibold">{checkingProvider ? "Checking provider…" : checkError ? "Check unavailable" : HEALTH_LABELS[capabilities.llm_runtime.health.state]}</div>
+                  {!checkingProvider && !checkError && capabilities.llm_runtime.health.checked_at && (
                     <div className="text-[var(--text-muted)]">
                       {new Date(capabilities.llm_runtime.health.checked_at).toLocaleString()} · {capabilities.llm_runtime.health.latency_ms} ms
                     </div>
                   )}
-                  {capabilities.llm_runtime.health.failure_code && (
+                  {!checkingProvider && !checkError && capabilities.llm_runtime.health.failure_code && (
                     <div className="text-[var(--accent-warn)]">{capabilities.llm_runtime.health.failure_code.replaceAll("_", " ")}</div>
                   )}
                 </div>
                 <button type="button" onClick={() => void handleProviderCheck()}
-                  disabled={checkingProvider || !capabilities.llm_runtime.health.configured}
+                  disabled={catalog.loading || checkingProvider || !capabilities.llm_runtime.health.configured}
                   className="mt-2 rounded-lg border border-[var(--border-strong)] px-2 py-1 text-xs disabled:opacity-50">
                   {checkingProvider ? "Checking…" : "Run synthetic check"}
                 </button>

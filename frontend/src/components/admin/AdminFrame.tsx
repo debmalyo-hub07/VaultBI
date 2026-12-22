@@ -1,9 +1,9 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { AnimatePresence, motion } from "motion/react";
+import { motion } from "motion/react";
 import {
   Activity,
   Bot,
@@ -48,6 +48,23 @@ export function AdminFrame({ adminUser, children }: AdminFrameProps) {
   const { theme, toggleTheme } = useTheme();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const menu = useRef<HTMLDialogElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const dialog = menu.current;
+    if (!mobileOpen || !dialog) return;
+    const desktop = window.matchMedia("(min-width: 48rem)");
+    const closeOnDesktop = () => { if (desktop.matches) setMobileOpen(false); };
+    dialog.showModal();
+    dialog.querySelector("button")?.focus();
+    desktop.addEventListener("change", closeOnDesktop);
+    return () => {
+      desktop.removeEventListener("change", closeOnDesktop);
+      dialog.close();
+      if (!desktop.matches) trigger.current?.focus();
+    };
+  }, [mobileOpen]);
   const [logoutError, setLogoutError] = useState("");
 
   const handleLogout = async () => {
@@ -61,7 +78,7 @@ export function AdminFrame({ adminUser, children }: AdminFrameProps) {
   };
 
   const renderNavLinks = (isMobile = false) => (
-    <nav className="flex-1 space-y-1 p-2.5">
+    <nav aria-label="Administration" className="flex-1 space-y-1 p-2.5">
       {NAV_ITEMS.map((item) => {
         const active = item.exact ? pathname === item.href : pathname.startsWith(item.href);
         const Icon = item.icon;
@@ -116,6 +133,7 @@ export function AdminFrame({ adminUser, children }: AdminFrameProps) {
           )}
           <button
             type="button"
+            aria-expanded={!collapsed}
             onClick={() => setCollapsed((c) => !c)}
             aria-label={collapsed ? "Expand navigation rail" : "Collapse navigation rail"}
             className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
@@ -128,47 +146,33 @@ export function AdminFrame({ adminUser, children }: AdminFrameProps) {
       </aside>
 
       {/* Mobile Drawer */}
-      <AnimatePresence>
-        {mobileOpen && (
-          <>
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
+      <dialog ref={menu} aria-label="Admin navigation"
+        onCancel={(event) => { event.preventDefault(); setMobileOpen(false); }}
+        onClick={(event) => { if (event.target === event.currentTarget) setMobileOpen(false); }}
+        className="fixed inset-y-0 left-0 m-0 h-dvh max-h-none w-64 bg-[var(--bg-surface)] p-0 text-[var(--text-primary)] backdrop:bg-black/50">
+        <div className="flex min-h-full flex-col">
+          <div className="flex h-14 items-center justify-between border-b border-[var(--border-subtle)] px-4">
+            <Link
+              href="/admin"
+              aria-label="VaultBI Command Overview"
               onClick={() => setMobileOpen(false)}
-              className="fixed inset-0 z-40 bg-black/50 md:hidden"
-            />
-            <motion.aside
-              initial={{ x: -270 }}
-              animate={{ x: 0 }}
-              exit={{ x: -270 }}
-              transition={{ type: "spring", stiffness: 360, damping: 32 }}
-              className="fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-[var(--border-strong)] bg-[var(--bg-surface)] md:hidden"
+              className="flex items-center gap-2 text-sm"
             >
-              <div className="flex h-14 items-center justify-between border-b border-[var(--border-subtle)] px-4">
-                <Link
-                  href="/admin"
-                  aria-label="VaultBI Command Overview"
-                  onClick={() => setMobileOpen(false)}
-                  className="flex items-center gap-2 text-sm"
-                >
-                  <VaultBrand />
-                  <span className="text-xs text-[var(--text-muted)]">Admin</span>
-                </Link>
-                <button
-                  type="button"
-                  onClick={() => setMobileOpen(false)}
-                  aria-label="Close navigation"
-                  className="rounded-lg p-1 text-[var(--text-muted)]"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              {renderNavLinks(true)}
-            </motion.aside>
-          </>
-        )}
-      </AnimatePresence>
+              <VaultBrand />
+              <span className="text-xs text-[var(--text-muted)]">Admin</span>
+            </Link>
+            <button
+              type="button"
+              onClick={() => setMobileOpen(false)}
+              aria-label="Close navigation"
+              className="rounded-lg p-1 text-[var(--text-muted)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          {renderNavLinks(true)}
+        </div>
+      </dialog>
 
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -177,6 +181,9 @@ export function AdminFrame({ adminUser, children }: AdminFrameProps) {
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
+              ref={trigger}
+              aria-haspopup="dialog"
+              aria-expanded={mobileOpen}
               aria-label="Open admin menu"
               className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-card)] md:hidden cursor-pointer"
             >

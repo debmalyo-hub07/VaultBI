@@ -26,6 +26,7 @@ export function ProvenanceDrawer({
     if (!open || !dialog) return;
     const trigger = document.activeElement;
     dialog.showModal();
+    dialog.querySelector("button")?.focus();
     return () => {
       dialog.close();
       if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus();
@@ -64,7 +65,7 @@ export function ProvenanceDrawer({
             <ReceiptText className="h-4 w-4 text-[var(--accent-primary)]" aria-hidden />
             Execution receipt
           </h2>
-          <button type="button" autoFocus onClick={close} aria-label="Close execution receipt"
+          <button type="button" onClick={close} aria-label="Close execution receipt"
             className="press-feedback rounded-lg border border-[var(--border-subtle)] p-2 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]">
             <X className="h-4 w-4" aria-hidden />
           </button>

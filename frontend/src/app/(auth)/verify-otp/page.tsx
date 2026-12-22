@@ -8,10 +8,9 @@ import { AuthPortalShell } from "@/components/auth/AuthPortalShell";
 import { OtpSixDigitInput } from "@/components/auth/OtpSixDigitInput";
 import { ApiClientError, resendOtpCode, verifyOtpCode } from "@/lib/api-client";
 
-function VerifyOtpForm() {
+function VerifyOtpForm({ reference }: { reference: string | null }) {
   const router = useRouter();
   const params = useSearchParams();
-  const reference = params.get("ref");
   const [email, setEmail] = useState("");
   const verification = reference ? { verification_ref: reference } : { email: email.trim() };
   const [delivery, setDelivery] = useState<string | null>(params.get("delivery"));
@@ -21,6 +20,14 @@ function VerifyOtpForm() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [resending, setResending] = useState(false);
+  const [verified, setVerified] = useState(false);
+  const busy = loading || resending || verified;
+
+  useEffect(() => {
+    if (!verified) return;
+    const timer = window.setTimeout(() => router.replace("/login"), 900);
+    return () => window.clearTimeout(timer);
+  }, [verified, router]);
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -30,17 +37,18 @@ function VerifyOtpForm() {
 
   const handleVerify = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (otp.length !== 6) {
+    if (busy) return;
+    setStatusMsg(null);
+    if (!/^\d{6}$/.test(otp)) {
       setError("Enter the complete 6-digit verification code.");
       return;
     }
     setError(null);
-    setStatusMsg(null);
     setLoading(true);
     try {
       await verifyOtpCode({ ...verification, otp_code: otp });
       setStatusMsg("Email verified. Returning to sign in…");
-      window.setTimeout(() => router.push("/login"), 900);
+      setVerified(true);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Verification failed.");
     } finally {
@@ -48,13 +56,14 @@ function VerifyOtpForm() {
     }
   };
 
-  const handleResend = async () => {
-    if ((!reference && !email.trim()) || cooldown > 0 || resending) return;
+  const handleResend = async (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (busy || cooldown > 0 || !event.currentTarget.form?.reportValidity()) return;
     setError(null);
     setStatusMsg(null);
     setResending(true);
     try {
       const res = await resendOtpCode(verification);
+      setOtp("");
       const mode = res.otp_delivery ?? delivery;
       if (mode) setDelivery(mode);
       setCooldown(60);
@@ -81,19 +90,26 @@ function VerifyOtpForm() {
           type="email"
           required
           value={email}
-          onChange={(e) => setEmail(e.target.value)}
+          disabled={busy}
+          onChange={(e) => {
+            setEmail(e.target.value);
+            setOtp("");
+            setStatusMsg(null);
+            setError(null);
+          }}
           autoComplete="email"
           className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm outline-none transition focus:border-[var(--accent-primary)]"
         />
       </div>}
       {reference && <button type="button" className="text-xs text-[var(--accent-primary)] underline"
-        onClick={() => router.replace("/verify-otp")}>Enter account email instead</button>}
+        disabled={busy} onClick={() => router.replace("/verify-otp")}>Enter account email instead</button>}
 
       <div className="space-y-2">
         <label className="text-xs font-medium text-[var(--text-secondary)] block">
           6-Digit Verification Code
         </label>
-        <OtpSixDigitInput value={otp} onChange={setOtp} disabled={loading} hasError={Boolean(error)} />
+        <OtpSixDigitInput value={otp} onChange={(value) => { setOtp(value); setError(null); }}
+          disabled={busy} hasError={Boolean(error)} />
       </div>
 
       {error && (
@@ -117,7 +133,7 @@ function VerifyOtpForm() {
 
       <button
         type="submit"
-        disabled={loading}
+        disabled={busy}
         className="flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent-primary)] py-2.5 text-sm font-semibold text-[var(--accent-primary-fg)] transition hover:bg-[var(--accent-primary-hover)] disabled:opacity-60 cursor-pointer"
       >
         {loading && <Loader2 className="h-4 w-4 motion-safe:animate-spin" />}
@@ -128,7 +144,7 @@ function VerifyOtpForm() {
         <button
           type="button"
           onClick={handleResend}
-          disabled={cooldown > 0 || resending}
+          disabled={cooldown > 0 || busy}
           className="inline-flex items-center gap-1.5 font-medium text-[var(--accent-primary)] disabled:text-[var(--text-muted)] cursor-pointer"
         >
           <RefreshCw className="h-3.5 w-3.5" />
@@ -142,6 +158,11 @@ function VerifyOtpForm() {
   );
 }
 
+function VerificationTarget() {
+  const reference = useSearchParams().get("ref");
+  return <VerifyOtpForm key={reference} reference={reference} />;
+}
+
 export default function VerifyOtpPage() {
   return (
     <AuthPortalShell
@@ -150,7 +171,7 @@ export default function VerifyOtpPage() {
       subtitle="Enter the 6-digit one-time verification code sent to your address."
     >
       <Suspense fallback={<div className="py-8 text-center text-sm text-[var(--text-muted)]">Loading...</div>}>
-        <VerifyOtpForm />
+        <VerificationTarget />
       </Suspense>
     </AuthPortalShell>
   );

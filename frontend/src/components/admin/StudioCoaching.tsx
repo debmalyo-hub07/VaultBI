@@ -110,6 +110,7 @@ export function StudioCoaching() {
       setRecords(data.guidance);
       setSources(registered);
       if (data.fixtures[0]) setDraft(fixtureDraft(data.fixtures[0]));
+      else setError("No synthetic references are available. Retry when a reference is configured.");
     }).catch((failure) => {
       if (!request.signal.aborted) setError(failure instanceof Error ? failure.message : "Could not load Model Studio.");
     }).finally(() => {
@@ -186,7 +187,8 @@ export function StudioCoaching() {
         </div>
         <button type="button" className={secondary} disabled={!draft || Boolean(busy)} onClick={() => openRecord()}>New draft</button>
       </div>
-      {error && <div role="alert" className="space-x-2 text-sm text-[var(--accent-danger)]">{error}
+      {error && <div role="alert" className="flex flex-col items-start gap-2 text-sm text-[var(--accent-danger)]">
+        <span>{error}</span>
         {!draft && <button type="button" className={secondary} onClick={() => {
           setError(""); setLoading(true); setLoadNonce((current) => current + 1);
         }}>Retry</button>}

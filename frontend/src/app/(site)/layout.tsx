@@ -23,7 +23,7 @@ export default async function SiteLayout({ children }: { children: ReactNode }) 
     <SiteEffects>
       <a href="#main-content" className="site-skip">Skip to content</a>
       <LandingNavbar workspaceLabel={workspaceLabel} />
-      <main id="main-content">{children}</main>
+      <main id="main-content" tabIndex={-1}>{children}</main>
       <SiteFooter workspaceLabel={workspaceLabel} />
     </SiteEffects>
   );

@@ -1,4 +1,5 @@
 import { parseSseStream, type ParsedSseEvent } from "./sse-parser";
+import { openConsent } from "./auth-navigation";
 import type {
   AnalysisContext,
   AdminSessionState,
@@ -276,7 +277,7 @@ export async function startGoogleSignIn(intent: GoogleIntent, currentPassword?: 
   if (consent.origin !== "https://accounts.google.com" || consent.pathname !== "/o/oauth2/v2/auth") {
     throw new Error("Invalid Google authorization URL.");
   }
-  window.location.assign(consent.href);
+  openConsent(consent);
 }
 
 export function setGoogleAccountPassword(password: string) {

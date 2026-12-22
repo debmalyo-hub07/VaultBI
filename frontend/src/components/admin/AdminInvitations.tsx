@@ -43,12 +43,20 @@ export function AdminInvitations({ adminUserId }: { adminUserId: string }) {
   }, []);
   useEffect(() => { void load(); }, [load]);
 
-  const selected = users.find((user) => user.user_id === target);
   const eligible = users.filter((user) => user.role !== "admin" && user.is_active && user.is_verified &&
     `${user.username} ${user.email}`.toLowerCase().includes(search.trim().toLowerCase()));
+  const selected = eligible.find((user) => user.user_id === target);
+
+  function changeRecipient(id = "") {
+    setTarget(id);
+    setPassword("");
+    setNotice("");
+    setDevelopmentLink("");
+  }
 
   async function issue(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy || (mode === "existing" && !selected)) return;
     setBusy(true);
     setError("");
     setNotice("");
@@ -108,17 +116,20 @@ export function AdminInvitations({ adminUserId }: { adminUserId: string }) {
       </p>}
       <form onSubmit={issue} className="space-y-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-5">
         <label className="block space-y-1 text-sm">Recipient type
-          <select value={mode} onChange={(event) => setMode(event.target.value)} className={input}>
+          <select disabled={busy} value={mode} onChange={(event) => {
+            setMode(event.target.value);
+            changeRecipient();
+          }} className={input}>
             <option value="existing">Existing verified account</option>
             <option value="new">New account by email</option>
           </select>
         </label>
         {mode === "existing" ? <>
           <label className="block space-y-1 text-sm">Find by username or email
-            <input type="search" value={search} onChange={(event) => { setSearch(event.target.value); setTarget(""); }} className={input} />
+            <input type="search" disabled={busy} value={search} onChange={(event) => { setSearch(event.target.value); changeRecipient(); }} className={input} />
           </label>
           <label className="block space-y-1 text-sm">Account
-            <select required value={target} onChange={(event) => setTarget(event.target.value)} className={input}>
+            <select required disabled={busy} value={selected?.user_id ?? ""} onChange={(event) => changeRecipient(event.target.value)} className={input}>
               <option value="">{loading ? "Loading accounts…" : "Choose an account"}</option>
               {eligible.map((user) => <option key={user.user_id} value={user.user_id}>{user.username} · {user.email}</option>)}
             </select>
@@ -126,7 +137,7 @@ export function AdminInvitations({ adminUserId }: { adminUserId: string }) {
           {selected && <p className="text-sm text-[var(--text-secondary)]">{selected.username} · {selected.email} · {selected.role.replaceAll("_", " ")} → Administrator</p>}
         </> : <>
           <label className="block space-y-1 text-sm">Recipient email
-            <input type="email" required value={email} onChange={(event) => setEmail(event.target.value)} className={input} />
+            <input type="email" required disabled={busy} value={email} onChange={(event) => { setEmail(event.target.value); changeRecipient(); }} className={input} />
           </label>
           <label className="block space-y-1 text-sm">Display name (optional)
             <input maxLength={80} value={displayName} onChange={(event) => setDisplayName(event.target.value)} className={input} />
@@ -138,7 +149,7 @@ export function AdminInvitations({ adminUserId }: { adminUserId: string }) {
         <label htmlFor="invite-admin-password" className="block text-sm">Confirm your current password</label>
         <PasswordField id="invite-admin-password" required maxLength={128} autoComplete="current-password"
           value={password} onChange={(event) => setPassword(event.target.value)} />
-        <button type="submit" className={primary} disabled={busy || (mode === "existing" && !target)}>Issue admin invitation</button>
+        <button type="submit" className={primary} disabled={busy || (mode === "existing" && !selected)}>Issue admin invitation</button>
       </form>
       <section className="space-y-3">
         <h2 className="text-lg font-semibold">Invitations</h2>

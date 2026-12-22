@@ -3,13 +3,13 @@ import type { SortingFn } from "@tanstack/react-table";
 interface SettlementDay {
   date: string;
   amount: string;
-  minorUnits: string;
+  sortAmount: string;
   chartValue: number;
   settledCount: string;
 }
 
 const compareSettlements: SortingFn<Record<string, unknown>> = (left, right, column) => {
-  const key = column === "settled_gross_volume" ? "minorUnits" : column;
+  const key = column === "settled_gross_volume" ? "sortAmount" : column;
   const integer = (value: unknown) => /^-?\d+$/.test(String(value)) ? BigInt(String(value)) : null;
   const a = integer(left.original[key]);
   const b = integer(right.original[key]);
@@ -29,7 +29,7 @@ export function settlementTableRows(days: SettlementDay[], currency: string) {
     settlement_date: row.date,
     settled_transactions: row.settledCount,
     settled_gross_volume: row.amount,
-    minorUnits: row.minorUnits,
+    sortAmount: row.sortAmount,
     currency,
   }));
 }
@@ -42,9 +42,12 @@ export function settlementDays(rows: Array<Record<string, unknown>>, currency: s
       || typeof row.minor_unit_exponent !== "number"
       || !Number.isInteger(row.minor_unit_exponent)
       || row.minor_unit_exponent < 0 || row.minor_unit_exponent > 6
-      || (typeof row.gpv_minor === "number" && !Number.isSafeInteger(row.gpv_minor))
+      || (typeof row.gpv_minor !== "string" && !Number.isSafeInteger(row.gpv_minor))
     ) return [];
 
+    // Date.parse normalizes impossible dates such as February 30 into March.
+    const date = new Date(row.kpi_date);
+    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== row.kpi_date) return [];
     const match = /^(-?)(\d+)$/.exec(String(row.gpv_minor));
     if (!match) return [];
     const [, sign, digits] = match;
@@ -58,7 +61,8 @@ export function settlementDays(rows: Array<Record<string, unknown>>, currency: s
     return [{
       date: row.kpi_date,
       amount: sign + BigInt(whole).toLocaleString("en-US") + fraction,
-      minorUnits: sign + digits,
+      // Compare exact amounts at the maximum supported scale, even across different exponents.
+      sortAmount: sign + digits + "0".repeat(6 - exponent),
       chartValue,
       settledCount: String(row.settled_txns ?? "—"),
     }];

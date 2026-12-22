@@ -27,9 +27,12 @@ export function GovernanceAuditPanel({ defaultEmail }: GovernanceAuditPanelProps
   const loadData = useCallback(async () => {
     setLoading(true);
     setStatusError(false);
+    setOtpResult(null);
+    setOtpError(null);
     try {
       setTelemetry(await fetchAdminTelemetry());
     } catch {
+      setTelemetry(null);
       setStatusError(true);
     } finally {
       setLoading(false);
@@ -102,7 +105,12 @@ export function GovernanceAuditPanel({ defaultEmail }: GovernanceAuditPanelProps
                 type="email"
                 required
                 value={testEmail}
-                onChange={(e) => setTestEmail(e.target.value)}
+                disabled={sendingOtp}
+                onChange={(e) => {
+                  setTestEmail(e.target.value);
+                  setOtpResult(null);
+                  setOtpError(null);
+                }}
                 placeholder="recipient@company.com"
                 className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs outline-none focus:border-[var(--accent-primary)]"
               />
@@ -148,6 +156,13 @@ export function GovernanceAuditPanel({ defaultEmail }: GovernanceAuditPanelProps
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
+                  {telemetry.recent_audit_runs.length === 0 && (
+                    <tr>
+                      <td colSpan={4} className="px-4 py-4 text-center text-[var(--text-muted)]">
+                        No recent queries recorded for this workspace.
+                      </td>
+                    </tr>
+                  )}
                   {telemetry.recent_audit_runs.map((run) => (
                     <tr key={run.audit_id} className="hover:bg-[var(--bg-elevated)]">
                       <td className="px-4 py-2.5 font-mono text-[11px]">

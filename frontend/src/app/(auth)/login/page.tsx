@@ -1,5 +1,7 @@
 "use client";
 
+import { replacePortal } from "@/lib/auth-navigation";
+
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -34,7 +36,7 @@ export default function LoginPage() {
     setLoading(true);
     try {
       await loginAccount({ identifier: identifier.trim(), password });
-      window.location.replace("/workspace");
+      replacePortal("/workspace");
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Unable to sign in.");
     } finally {

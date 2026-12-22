@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
 import { Activity, MessageSquare, RefreshCw, Shield, Users } from "lucide-react";
 import { ApiClientError, fetchAdminUserDashboard } from "@/lib/api-client";
@@ -20,20 +20,26 @@ export function UserDashboardInspector({
   selectedUserId,
   onSelectUser,
 }: UserDashboardInspectorProps) {
+  const latest = useRef(0);
   const [payload, setPayload] = useState<UserDashboardPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadDashboard = useCallback(async (userId: string) => {
+    const id = ++latest.current;
+    setPayload(null);
     setLoading(true);
     setError(null);
     try {
       const data = await fetchAdminUserDashboard(userId);
+      if (id !== latest.current) return;
+      if (data.user.user_id !== userId) throw new Error("Unexpected dashboard user");
       setPayload(data);
     } catch (err) {
+      if (id !== latest.current) return;
       setError(err instanceof ApiClientError ? err.message : "Failed to load user dashboard.");
     } finally {
-      setLoading(false);
+      if (id === latest.current) setLoading(false);
     }
   }, []);
 
@@ -44,7 +50,11 @@ export function UserDashboardInspector({
     }
     if (selectedUserId) {
       void loadDashboard(selectedUserId);
+      return () => { latest.current++; };
     }
+    setLoading(false);
+    setError(null);
+    setPayload(null);
   }, [loadDashboard, onSelectUser, selectedUserId, users]);
 
   return (
@@ -88,7 +98,7 @@ export function UserDashboardInspector({
       </div>
 
       {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-[var(--accent-danger)]">
+        <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-[var(--accent-danger)]">
           {error}
         </div>
       )}
@@ -107,7 +117,7 @@ export function UserDashboardInspector({
         </div>
       )}
 
-      {!loading && payload && (
+      {!loading && payload && payload.user.user_id === selectedUserId && (
         <motion.div
           key={payload.user.user_id}
           initial={{ opacity: 0, y: 8 }}

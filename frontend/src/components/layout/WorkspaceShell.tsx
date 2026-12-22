@@ -94,6 +94,8 @@ export function WorkspaceShell({
 
   const abortRef = useRef<AbortController | null>(null);
   const selectionRef = useRef(0);
+  const listRequest = useRef(0);
+  useEffect(() => () => { abortRef.current?.abort(); }, []);
   const generationRef = useRef(0);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const overviewInFlight = useRef(false);
@@ -137,12 +139,12 @@ export function WorkspaceShell({
   }, [apiBase]);
 
   const loadInitialData = useCallback(async () => {
+    const request = ++listRequest.current;
     if (hasOverview) {
       void loadRoleOverview();
-      const selection = selectionRef.current;
       try {
         const list = await fetchThreads(apiBase);
-        if (selection === selectionRef.current) setThreads(list);
+        if (request === listRequest.current) setThreads(list);
       } catch {
         // The overview and composer can be used without the conversation list.
       }
@@ -153,7 +155,7 @@ export function WorkspaceShell({
       const [overviewResult, threadResult] = await Promise.allSettled([fetchOverview(apiBase), fetchThreads(apiBase)]);
       if (overviewResult.status === "fulfilled") setOverview(overviewResult.value);
       else setOverview(null);
-      if (threadResult.status === "fulfilled") setThreads(threadResult.value);
+      if (request === listRequest.current && threadResult.status === "fulfilled") setThreads(threadResult.value);
     } finally {
       setOverviewLoading(false);
     }
@@ -177,6 +179,8 @@ export function WorkspaceShell({
 
   useEffect(() => {
     const handleCtrlK = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.repeat || e.isComposing || activeTab !== "copilot") return;
+      if (!commandOpen && document.querySelector("dialog[open]")) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setCommandOpen((prev) => !prev);
@@ -184,7 +188,7 @@ export function WorkspaceShell({
     };
     window.addEventListener("keydown", handleCtrlK);
     return () => window.removeEventListener("keydown", handleCtrlK);
-  }, []);
+  }, [activeTab, commandOpen]);
 
   useEffect(() => {
     if (hasOverview && (workspaceView !== "analysis" || turns.length === 0)) return;
@@ -194,18 +198,19 @@ export function WorkspaceShell({
 
   useEffect(() => {
     const dialog = conversationDialogRef.current;
-    if (!hasOverview || !mobileSidebarOpen || !dialog) return;
+    if (!mobileSidebarOpen || !dialog) return;
     const trigger = conversationMenuTriggerRef.current;
     const desktop = window.matchMedia("(min-width: 48rem)");
     const closeOnDesktop = () => { if (desktop.matches) setMobileSidebarOpen(false); };
     dialog.showModal();
+    dialog.querySelector("button")?.focus();
     desktop.addEventListener("change", closeOnDesktop);
     return () => {
       desktop.removeEventListener("change", closeOnDesktop);
       dialog.close();
       if (!desktop.matches) trigger?.focus();
     };
-  }, [hasOverview, mobileSidebarOpen]);
+  }, [mobileSidebarOpen]);
 
   const openCopilot = () => {
     setWorkspaceView("analysis");
@@ -227,6 +232,9 @@ export function WorkspaceShell({
   const handleSelectThread = async (threadId: string) => {
     const selection = ++selectionRef.current;
     abortRef.current?.abort();
+    setDrawerProvenance(null);
+    setSuggestedPrompt(null);
+    generationRef.current = 0;
     setAnalysisContext({});
     setContextNotice(null);
     setTurns([]);
@@ -238,6 +246,7 @@ export function WorkspaceShell({
     try {
       const detail = await fetchThreadDetail(threadId, apiBase);
       if (selection !== selectionRef.current) return;
+      if (detail.thread_id !== threadId) throw new Error("Unexpected conversation");
       generationRef.current = detail.context_generation;
       setAnalysisContext(detail.active_artifact);
       const mapped: ChatTurn[] = detail.messages.map((m) => {
@@ -263,7 +272,9 @@ export function WorkspaceShell({
       });
       setTurns(mapped);
     } catch {
-      if (selection === selectionRef.current) setContextNotice("Unable to load this conversation.");
+      if (selection !== selectionRef.current) return;
+      setActiveThreadId(null);
+      setContextNotice("Unable to load this conversation. Select it again to retry or send a new question to start a conversation.");
     } finally {
       if (selection === selectionRef.current) setThreadLoading(false);
     }
@@ -272,6 +283,8 @@ export function WorkspaceShell({
   const handleNewThread = () => {
     selectionRef.current++;
     abortRef.current?.abort();
+    setDrawerProvenance(null);
+    setSuggestedPrompt(null);
     generationRef.current = 0;
     setAnalysisContext({});
     setThreadLoading(false);
@@ -295,6 +308,9 @@ export function WorkspaceShell({
     try {
       const result = await resetContext(activeThreadId, apiBase);
       if (selection !== selectionRef.current) return;
+      if (result.thread_id !== activeThreadId || result.context_generation <= generationRef.current) {
+        throw new Error("Unexpected context reset");
+      }
       generationRef.current = result.context_generation;
       setAnalysisContext({});
       setContextNotice("Analysis context cleared. Your conversation is still visible.");
@@ -356,7 +372,7 @@ export function WorkspaceShell({
       await streamBiChat(
         { question, model_id: selectedModel, ...(activeThreadId ? { thread_id: activeThreadId } : {}) },
         (ev: ParsedSseEvent) => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || receivedFinish) return;
           switch (ev.type) {
             case "data-stage-status":
               updateAssistant((t) => ({ ...t, stages: [...t.stages, ev.data] }));
@@ -398,7 +414,7 @@ export function WorkspaceShell({
               }));
               break;
             case "data-context":
-              if (ev.data.generation >= generationRef.current) {
+              if ((!activeThreadId || ev.data.thread_id === activeThreadId) && ev.data.generation >= generationRef.current) {
                 generationRef.current = ev.data.generation;
                 setAnalysisContext(ev.data.context);
               }
@@ -408,7 +424,7 @@ export function WorkspaceShell({
               break;
             case "finish":
               receivedFinish = true;
-              failed = ev.finishReason === "error";
+              failed ||= ev.finishReason === "error";
               if (ev.thread_id) setActiveThreadId(ev.thread_id);
               updateAssistant((t) => ({
                 ...t,
@@ -438,8 +454,9 @@ export function WorkspaceShell({
           : turn);
       }
       if (selection === selectionRef.current) {
+        const request = ++listRequest.current;
         void fetchThreads(apiBase).then((refreshed) => {
-          if (selection === selectionRef.current) setThreads(refreshed);
+          if (request === listRequest.current) setThreads(refreshed);
         }).catch(() => {});
       }
     } catch (err) {
@@ -483,12 +500,12 @@ export function WorkspaceShell({
           <div className="flex min-w-0 flex-wrap items-center gap-2 sm:flex-nowrap sm:gap-3">
             {activeTab === "copilot" && (
               <button
-                ref={hasOverview ? conversationMenuTriggerRef : undefined}
+                ref={conversationMenuTriggerRef}
                 type="button"
                 onClick={() => setMobileSidebarOpen(true)}
                 aria-label="Open conversations"
-                aria-haspopup={hasOverview ? "dialog" : undefined}
-                aria-expanded={hasOverview ? mobileSidebarOpen : undefined}
+                aria-haspopup="dialog"
+                aria-expanded={mobileSidebarOpen}
                 className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-card)] md:hidden cursor-pointer"
               >
                 <Menu className="h-5 w-5" />
@@ -566,6 +583,30 @@ export function WorkspaceShell({
         </header>
       )}
 
+      {/* Mobile Thread Drawer */}
+      {mobileSidebarOpen && (
+        <dialog
+          ref={conversationDialogRef}
+          className={hasOverview ? "finance-conversation-dialog" : "fixed inset-y-0 left-0 m-0 h-dvh max-h-none w-72 bg-[var(--bg-surface)] p-0 text-[var(--text-primary)] open:flex open:flex-col backdrop:bg-black/50"}
+          aria-labelledby="finance-conversations-title"
+          onCancel={(event) => { event.preventDefault(); setMobileSidebarOpen(false); }}
+        >
+          <div className={hasOverview ? "finance-conversation-heading" : "flex items-center justify-between p-3"}>
+            <h2 id="finance-conversations-title">Conversations</h2>
+            <button type="button" aria-label="Close conversations" className="finance-control p-2"
+              onClick={() => setMobileSidebarOpen(false)}><X size={18} aria-hidden /></button>
+          </div>
+          <div className="min-h-0 flex-1">
+            <ThreadSidebar
+              threads={threads}
+              activeThreadId={activeThreadId}
+              onSelectThread={(id) => void handleSelectThread(id)}
+              onNewThread={handleNewThread}
+            />
+          </div>
+        </dialog>
+      )}
+
       {/* Main Content Area */}
       <div className="flex-1 overflow-hidden">
         <AnimatePresence mode="wait">
@@ -588,67 +629,6 @@ export function WorkspaceShell({
                 />
               </div>
 
-              {/* Mobile Thread Drawer */}
-              {hasOverview ? (
-                <dialog
-                  ref={conversationDialogRef}
-                  className="finance-conversation-dialog"
-                  aria-labelledby="finance-conversations-title"
-                  onCancel={(event) => { event.preventDefault(); setMobileSidebarOpen(false); }}
-                >
-                  <div className="finance-conversation-heading">
-                    <h2 id="finance-conversations-title">Conversations</h2>
-                    <button type="button" autoFocus aria-label="Close conversations" className="finance-control"
-                      onClick={() => setMobileSidebarOpen(false)}><X size={18} aria-hidden /></button>
-                  </div>
-                  <div className="min-h-0 flex-1">
-                    <ThreadSidebar
-                      threads={threads}
-                      activeThreadId={activeThreadId}
-                      onSelectThread={(id) => void handleSelectThread(id)}
-                      onNewThread={handleNewThread}
-                    />
-                  </div>
-                </dialog>
-              ) : (
-              <AnimatePresence>
-                {mobileSidebarOpen && (
-                  <>
-                    <motion.div
-                      initial={{ opacity: 0 }}
-                      animate={{ opacity: 1 }}
-                      exit={{ opacity: 0 }}
-                      onClick={() => setMobileSidebarOpen(false)}
-                      className="fixed inset-0 z-40 bg-black/50 md:hidden"
-                    />
-                    <motion.div
-                      initial={{ x: -270 }}
-                      animate={{ x: 0 }}
-                      exit={{ x: -270 }}
-                      className="fixed inset-y-0 left-0 z-50 w-64 md:hidden"
-                    >
-                      <div className="flex justify-end bg-[var(--bg-surface)] p-2">
-                        <button
-                          type="button"
-                          onClick={() => setMobileSidebarOpen(false)}
-                          aria-label="Close conversations"
-                          className="p-1 text-[var(--text-muted)]"
-                        >
-                          <X className="h-4 w-4" />
-                        </button>
-                      </div>
-                      <ThreadSidebar
-                        threads={threads}
-                        activeThreadId={activeThreadId}
-                        onSelectThread={(id) => void handleSelectThread(id)}
-                        onNewThread={handleNewThread}
-                      />
-                    </motion.div>
-                  </>
-                )}
-              </AnimatePresence>
-              )}
-
               {hasOverview && (
                 <main hidden={workspaceView !== "overview"} className="finance-workspace finance-dashboard-scroll">
                   {isExecutive ? (
@@ -661,10 +641,17 @@ export function WorkspaceShell({
                 </main>
               )}
               <div
-                role={hasOverview ? "main" : undefined}
+                role={embedded ? undefined : "main"}
                 hidden={hasOverview && workspaceView === "overview"}
                 className={`${hasOverview && workspaceView === "overview" ? "hidden" : "flex"} min-w-0 flex-1 flex-col overflow-hidden`}
               >
+                {embedded && (
+                  <button type="button" ref={conversationMenuTriggerRef} aria-haspopup="dialog"
+                    aria-expanded={mobileSidebarOpen} onClick={() => setMobileSidebarOpen(true)}
+                    className="flex items-center gap-2 p-3 md:hidden">
+                    <Menu size={16} aria-hidden /> Open conversations
+                  </button>
+                )}
                 <div className={`${hasOverview ? "finance-workspace" : "aurora-surface"} flex-1 overflow-y-auto px-3 py-5 sm:px-6 sm:py-7`}>
                   <div className="mx-auto max-w-4xl space-y-5">
                     {hasOverview && (

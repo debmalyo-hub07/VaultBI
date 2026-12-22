@@ -23,7 +23,7 @@ export function AdminUsersConsole({ adminUserId }: AdminUsersConsoleProps) {
   };
   const handleUsersLoaded = useCallback((list: AdminUserRecord[]) => {
     setUsers(list);
-    setSelectedUserId((prev) => prev ?? list[0]?.user_id ?? null);
+    setSelectedUserId((prev) => list.some((user) => user.user_id === prev) ? prev : list[0]?.user_id ?? null);
   }, []);
 
   return (

@@ -14,7 +14,7 @@ export function OtpSixDigitInput({ value, onChange, disabled, hasError }: OtpSix
   const inputsRef = useRef<Array<HTMLInputElement | null>>([]);
   const [focusedIdx, setFocusedIdx] = useState<number | null>(null);
 
-  const digits = Array.from({ length: 6 }, (_, i) => value[i] ?? "");
+  const digits = Array.from({ length: 6 }, (_, i) => value[i]?.trim() ?? "");
 
   useEffect(() => {
     inputsRef.current[0]?.focus();
@@ -22,36 +22,25 @@ export function OtpSixDigitInput({ value, onChange, disabled, hasError }: OtpSix
 
   const updateDigit = (index: number, char: string) => {
     const clean = char.replace(/\D/g, "");
-    if (!clean) {
-      const arr = [...digits];
-      arr[index] = "";
-      onChange(arr.join(""));
+    if (char && !clean) return;
+    if (clean.length === 6) {
+      onChange(clean);
+      inputsRef.current[5]?.focus();
       return;
     }
-
-    // Handle paste of multiple digits
-    if (clean.length > 1) {
-      const pasted = clean.slice(0, 6);
-      onChange(pasted);
-      const nextFocus = Math.min(5, pasted.length - 1);
-      inputsRef.current[nextFocus]?.focus();
-      return;
-    }
-
-    const arr = [...digits];
-    arr[index] = clean;
-    onChange(arr.join(""));
-    if (index < 5) {
-      inputsRef.current[index + 1]?.focus();
-    }
+    // Preserve empty positions when editing the middle of a code.
+    const next = [...digits];
+    next[index] = clean.slice(-1);
+    onChange(next.map((digit) => digit || " ").join("").trimEnd());
+    if (clean) inputsRef.current[index + 1]?.focus();
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
     const pasted = e.clipboardData.getData("text").replace(/\D/g, "").slice(0, 6);
-    if (!pasted) return;
     e.preventDefault();
+    if (!pasted) return;
     onChange(pasted);
-    const nextFocus = Math.min(5, Math.max(0, pasted.length - 1));
+    const nextFocus = Math.min(5, pasted.length);
     inputsRef.current[nextFocus]?.focus();
   };
 
@@ -85,7 +74,7 @@ export function OtpSixDigitInput({ value, onChange, disabled, hasError }: OtpSix
           value={digit}
           aria-label={`Verification digit ${idx + 1}`}
           aria-invalid={hasError || undefined}
-          onFocus={() => setFocusedIdx(idx)}
+          onFocus={(event) => { setFocusedIdx(idx); event.currentTarget.select(); }}
           onBlur={() => setFocusedIdx(null)}
           onChange={(e) => updateDigit(idx, e.target.value)}
           onPaste={handlePaste}

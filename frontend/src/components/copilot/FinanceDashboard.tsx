@@ -89,7 +89,7 @@ export function FinanceDashboard({
               <header className="finance-panel-heading">
                 <div>
                   <h2 id="finance-trend-title">Daily settled volume</h2>
-                  <p>Recent detail · {overview.rows.length}{rowCount ? ` of ${rowCount}` : ""} date-and-currency rows</p>
+                  <p>Recent detail · {overview.rows.length}{rowCount ? ` of ${rowCount}` : ""} date-and-currency {String(rowCount || overview.rows.length) === "1" ? "row" : "rows"}</p>
                 </div>
                 {currencies.length > 0 && (
                   <select className="finance-control finance-currency-select" aria-label="Trend currency"

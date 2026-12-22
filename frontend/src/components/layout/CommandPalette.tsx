@@ -16,10 +16,15 @@ export function CommandPalette({ open, prompts, onClose, onSelectPrompt }: Comma
   const matching = prompts.filter((prompt) => prompt.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
   useEffect(() => {
     const dialog = dialogRef.current;
-    if (!open || !dialog) return;
+    if (!open) {
+      setQuery("");
+      return;
+    }
+    if (!dialog) return;
     const trigger = document.activeElement;
     dialog.showModal();
-    dialog.querySelector<HTMLInputElement>("input[type=search]")?.focus({ preventScroll: true });
+    const search = dialog.querySelector<HTMLInputElement>("input[type=search]");
+    (search ?? dialog.querySelector("button"))?.focus({ preventScroll: true });
     return () => {
       dialog.close();
       if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus();
