@@ -16,7 +16,7 @@ interface ExecutiveDashboardProps {
 }
 
 const dateFormat = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: "UTC" });
-const cohort = (row: Record<string, unknown>) => String(row.merchant_tier ?? "Unspecified");
+const cohort = (row: Record<string, unknown>) => String(row.merchant_tier ?? "").trim() || "Unspecified";
 
 export function ExecutiveDashboard({ overview, loading, refreshFailed, onRefresh, onOpenCopilot }: ExecutiveDashboardProps) {
   const [pickedCurrency, setPickedCurrency] = useState("");
@@ -29,7 +29,7 @@ export function ExecutiveDashboard({ overview, loading, refreshFailed, onRefresh
     const currencyRows = rows.filter((row) => row.currency === currency);
     const tiers = overview?.columns.includes("merchant_tier") ? [...new Set(currencyRows.map(cohort))].sort() : [];
     const tier = tiers.includes(pickedTier) ? pickedTier : tiers[0];
-    const days = settlementDays(tier ? currencyRows.filter((row) => cohort(row) === tier) : currencyRows, currency);
+    const days = settlementDays(tier !== undefined ? currencyRows.filter((row) => cohort(row) === tier) : currencyRows, currency);
     const dates = [...new Set(days.map((day) => day.date))].sort().map((date) => new Date(date));
     const start = dates[0];
     const end = dates.at(-1);

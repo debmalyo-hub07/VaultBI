@@ -1,5 +1,7 @@
 "use client";
 
+import { replacePortal } from "@/lib/auth-navigation";
+
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -44,7 +46,7 @@ export default function AdminLoginPage() {
     setLoading(true);
     try {
       await loginAdminAccount({ identifier: identifier.trim(), password });
-      window.location.replace("/admin");
+      replacePortal("/admin");
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Unable to sign in to Admin Portal.");
     } finally {

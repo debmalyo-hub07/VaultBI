@@ -69,7 +69,7 @@ def _validate_golden_payload(
     clean_slug = slug.strip().lower()
     if not _SLUG_RE.fullmatch(clean_slug):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Slug must be lowercase alphanumeric with hyphens (3-100 chars).",
         )
 
@@ -77,14 +77,14 @@ def _validate_golden_payload(
     clean_view = target_view.strip()
     if clean_view not in valid_views:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"target_view must be one of {sorted(valid_views)}.",
         )
 
     clean_roles = [r.strip() for r in allowed_roles if r.strip() in VALID_ROLES]
     if not clean_roles:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Select at least one valid role.",
         )
 
@@ -102,7 +102,7 @@ def _validate_golden_payload(
         )
         if not ast_res.allowed or clean_view not in ast_res.referenced_views:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"SQL example is invalid for {role}: {ast_res.block_reason or 'target view is missing'}",
             )
         normalized_sql = ast_res.normalized_sql

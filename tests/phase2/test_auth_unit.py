@@ -345,9 +345,35 @@ def test_separated_portal_cookie_isolation_offline() -> None:
     assert client.get("/api/v1/auth/admin/me").status_code == 403
 
 
-def test_golden_sql_studio_validation_rejects_mutations_and_pans() -> None:
-    from fastapi import HTTPException
+@pytest.mark.parametrize(
+    ("overrides", "detail"),
+    [
+        ({"slug": "bad slug"}, "Slug must"),
+        ({"target_view": "unknown"}, "target_view must"),
+        ({"allowed_roles": ["unknown"]}, "Select at least one valid role"),
+        ({"sql_template": "DELETE FROM fintech_core.transactions WHERE posted_at >= CURRENT_DATE"},
+         "SQL example is invalid"),
+    ],
+)
+def test_invalid_studio_examples_return_422(overrides, detail) -> None:
+    from app.api.admin_studio_routes import _validate_golden_payload
 
+    payload = {
+        "slug": "valid-example",
+        "title": "Daily currency",
+        "question_pattern": "show currencies",
+        "target_view": "bi_views.v_bi_txn_summary",
+        "allowed_roles": ["admin"],
+        "sql_template": "SELECT currency FROM bi_views.v_bi_txn_summary WHERE posted_at >= CURRENT_DATE LIMIT 10",
+        "tags_text": "",
+    }
+    with pytest.raises(HTTPException) as exc:
+        _validate_golden_payload(**(payload | overrides), settings=get_settings())
+    assert exc.value.status_code == 422
+    assert exc.value.detail.startswith(detail)
+
+
+def test_golden_sql_studio_validation_rejects_pans_and_accepts_valid_sql() -> None:
     from app.api.admin_studio_routes import _validate_golden_payload
 
     test_settings = Settings(
@@ -370,19 +396,7 @@ def test_golden_sql_studio_validation_rejects_mutations_and_pans() -> None:
         brevo_sender_email="",
     )
 
-    with pytest.raises(HTTPException):
-        _validate_golden_payload(
-            slug="bad-delete",
-            title="Attempt mutation",
-            question_pattern="delete transactions",
-            target_view="bi_views.v_bi_txn_summary",
-            allowed_roles=["admin"],
-            sql_template="DELETE FROM fintech_core.transactions WHERE posted_at >= CURRENT_DATE",
-            tags_text="bad",
-            settings=test_settings,
-        )
-
-    with pytest.raises(HTTPException):
+    with pytest.raises(HTTPException) as exc:
         _validate_golden_payload(
             slug="bad-pan",
             title="Card 4111111111111111 leak",
@@ -393,6 +407,8 @@ def test_golden_sql_studio_validation_rejects_mutations_and_pans() -> None:
             tags_text="",
             settings=test_settings,
         )
+
+    assert exc.value.status_code == 400
 
     slug, *_rest, norm_sql, _tags = _validate_golden_payload(
         slug="valid-currency-gpv",

@@ -18,9 +18,13 @@ export function GoogleAccountControls() {
   useEffect(() => {
     let active = true;
     const result = new URLSearchParams(window.location.search).get("google");
-    if (result === "linked") setNotice("Google is linked to your VaultBI account.");
+
     if (result === "failed") setError("Google verification did not finish. Confirm that you chose the correct Google account and try again.");
-    void fetchGoogleAccount().then((status) => { if (active) setAccount(status); }).catch(() => {
+    void fetchGoogleAccount().then((status) => {
+      if (!active) return;
+      setAccount(status);
+      if (result === "linked" && status.linked) setNotice("Google is linked to your VaultBI account.");
+    }).catch(() => {
       if (active) setError("Could not load your Google sign-in settings. Refresh the page to retry.");
     });
     return () => { active = false; };

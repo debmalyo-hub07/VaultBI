@@ -26,10 +26,11 @@ export function OverviewDashboard({ overview, loading, onRetry, onSelectPrompt }
     const currency = currencies.includes(pickedCurrency) ? pickedCurrency
       : currencies.includes("USD") ? "USD" : currencies[0] ?? "";
     const currencyRows = rows.filter((row) => row.currency === currency);
+    const cohort = (row: Record<string, unknown>) => String(row.merchant_tier ?? "").trim() || "Unspecified";
     const tiers = overview.columns.includes("merchant_tier")
-      ? [...new Set(currencyRows.map(({ merchant_tier }) => String(merchant_tier ?? "Unspecified")))].sort() : [];
+      ? [...new Set(currencyRows.map(cohort))].sort() : [];
     const tier = tiers.includes(pickedTier) ? pickedTier : tiers[0];
-    const selectedRows = tier ? currencyRows.filter((row) => (row.merchant_tier ?? "Unspecified") === tier) : currencyRows;
+    const selectedRows = tier ? currencyRows.filter((row) => cohort(row) === tier) : currencyRows;
     const days = settlementDays(selectedRows, currency);
     if (!days.length) return null;
     return { chart: settlementChart(days, currency), currencies, currency, tiers, tier, dateCount: days.length };
@@ -91,7 +92,7 @@ export function OverviewDashboard({ overview, loading, onRetry, onSelectPrompt }
                 : `${preview.dateCount} ${preview.dateCount === 1 ? "day" : "days"} in preview`}</p>
             </div>
           )}
-        <button type="button" aria-pressed={tableVisible} onClick={() => setTableVisible((current) => !current)}
+        <button type="button" onClick={() => setTableVisible((current) => !current)}
           className="press-feedback rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] px-3 py-1.5 text-xs font-medium">
           {tableVisible ? "Chart view" : "Table view"}
         </button>

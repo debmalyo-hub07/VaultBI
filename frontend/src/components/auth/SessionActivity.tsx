@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect } from "react";
+import { reloadSession } from "@/lib/auth-navigation";
 
 export function SessionActivity({ admin = false, expectedRole }: { admin?: boolean; expectedRole?: string }) {
   useEffect(() => {
@@ -14,7 +15,8 @@ export function SessionActivity({ admin = false, expectedRole }: { admin?: boole
       lastActivity = Date.now();
       void fetch(path, { method: "POST", cache: "no-store" })
         .then((response) => {
-          if (response.status === 401 || response.status === 403) window.location.reload();
+          if (controller.signal.aborted) return;
+          if (response.status === 401 || response.status === 403) reloadSession();
           else if (!response.ok) lastActivity = 0;
         })
         .catch(() => { lastActivity = 0; });
@@ -26,10 +28,12 @@ export function SessionActivity({ admin = false, expectedRole }: { admin?: boole
       lastCheck = Date.now();
       try {
         const response = await fetch("/api/session", { cache: "no-store", signal: controller.signal });
-        if (response.status === 401 || response.status === 403) window.location.reload();
+        if (controller.signal.aborted) return;
+        if (response.status === 401 || response.status === 403) reloadSession();
         if (!response.ok) return;
-        const { user } = (await response.json()) as { user?: { role?: string } };
-        if (expectedRole && user?.role && user.role !== expectedRole) window.location.reload();
+        const { user, authenticated } = (await response.json()) as { authenticated?: boolean; user?: { role?: string } };
+        if (controller.signal.aborted) return;
+        if (authenticated === false || (expectedRole && user?.role && user.role !== expectedRole)) reloadSession();
       } catch {
         // Keep the current view during a transient backend or network outage.
       } finally {
@@ -60,7 +64,7 @@ export function SessionActivity({ admin = false, expectedRole }: { admin?: boole
 export function RestorePageSession() {
   useEffect(() => {
     const restore = (event: PageTransitionEvent) => {
-      if (event.persisted) window.location.reload();
+      if (event.persisted) reloadSession();
     };
     window.addEventListener("pageshow", restore);
     return () => window.removeEventListener("pageshow", restore);

@@ -36,7 +36,7 @@ export function StudioSources() {
 
   async function register(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || loading) return;
     const form = event.currentTarget;
     const values = new FormData(form);
     const read = (key: keyof StudioSourceInput) => String(values.get(key) ?? "").trim();
@@ -68,7 +68,7 @@ export function StudioSources() {
       {error && <p role="alert" className="text-sm text-[var(--accent-danger)]">{error}</p>}
       {notice && <p role="status" className="status-success rounded-xl p-3 text-sm">{notice}</p>}
       <form onSubmit={register} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
-        <fieldset disabled={busy} className="grid gap-4 sm:grid-cols-2">
+        <fieldset disabled={busy || loading} className="grid gap-4 sm:grid-cols-2">
           <legend className="pb-3 text-sm font-semibold">Register a reference</legend>
           {fields.map((field) => (
             <label key={field.key} className={`text-xs font-medium ${field.key === "supports" ? "sm:col-span-2" : ""}`}>
@@ -89,7 +89,7 @@ export function StudioSources() {
         </fieldset>
       </form>
       {loading ? <p role="status" className="text-sm text-[var(--text-muted)]">Loading references…</p> : (
-        sources.length === 0 ? <p className="text-sm text-[var(--text-muted)]">No references registered.</p> : (
+          sources.length === 0 ? !error && <p className="text-sm text-[var(--text-muted)]">No references registered.</p> : (
           <ul className="grid gap-3 sm:grid-cols-2">
             {sources.map((source) => (
               <li key={source.source_id} className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 text-sm">

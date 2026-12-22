@@ -14,19 +14,20 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [theme, setTheme] = useState<Theme>("dark");
 
   useEffect(() => {
-    const saved = window.localStorage.getItem("vaultbi-theme");
+    let saved: string | null = null;
+    try { saved = window.localStorage.getItem("vaultbi-theme"); }
+    catch { /* Storage can be disabled by the browser. */ }
     const nextTheme: Theme = saved === "light" ? "light" : "dark";
     setTheme(nextTheme);
     document.documentElement.setAttribute("data-theme", nextTheme);
   }, []);
 
   const toggleTheme = () => {
-    setTheme((prev) => {
-      const next: Theme = prev === "dark" ? "light" : "dark";
-      window.localStorage.setItem("vaultbi-theme", next);
-      document.documentElement.setAttribute("data-theme", next);
-      return next;
-    });
+    const next = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    document.documentElement.setAttribute("data-theme", next);
+    try { window.localStorage.setItem("vaultbi-theme", next); }
+    catch { /* Keep the current session usable without storage. */ }
   };
 
   return (

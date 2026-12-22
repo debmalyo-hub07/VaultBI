@@ -32,6 +32,9 @@ export function TeamAccessPanel({
       setUsers(list);
       onUsersLoaded?.(list);
     } catch (err) {
+      setUsers([]);
+      onUsersLoaded?.([]);
+      setSelectedUser(null);
       setError(err instanceof ApiClientError ? err.message : "Unable to load users.");
     } finally {
       setLoading(false);
@@ -61,6 +64,7 @@ export function TeamAccessPanel({
         </div>
         <button
           type="button"
+          disabled={loading || Boolean(selectedUser)}
           onClick={() => void loadUsers()}
           className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--border-strong)] cursor-pointer"
         >
@@ -126,7 +130,7 @@ export function TeamAccessPanel({
                       type="button"
                       aria-label={`Change role for ${u.username}`}
                       aria-haspopup="dialog"
-                      disabled={isSelf}
+                      disabled={isSelf || loading}
                       onClick={() => { setNotice(""); setSelectedUser(u); }}
                       className="prompt-choice inline-flex min-h-10 items-center gap-2 whitespace-nowrap rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[var(--text-primary)]"
                     >

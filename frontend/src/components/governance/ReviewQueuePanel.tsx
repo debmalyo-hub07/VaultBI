@@ -201,6 +201,8 @@ export function ReviewQueuePanel({
                   Audit note (optional)
                   <input
                     type="text"
+                    maxLength={500}
+                    disabled={busyId !== null || loading || Boolean(loadError)}
                     value={reasonById[item.approval_id] ?? ""}
                     onChange={(e) =>
                       setReasonById((prev) => ({ ...prev, [item.approval_id]: e.target.value }))

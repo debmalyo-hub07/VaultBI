@@ -1,5 +1,7 @@
 "use client";
 
+import { replacePortal } from "@/lib/auth-navigation";
+
 import Link from "next/link";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { acceptAdminInvitation, fetchInvitationDetails, fetchSession, logoutAccount } from "@/lib/api-client";
@@ -14,6 +16,8 @@ export function AcceptAdminInvitation() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [sessionUnavailable, setSessionUnavailable] = useState(false);
 
   useEffect(() => {
     if (!inviteToken.current) {
@@ -26,12 +30,19 @@ export function AcceptAdminInvitation() {
     }
     let current = true;
     void Promise.all([fetchInvitationDetails(inviteToken.current), fetchSession()]).then(([invite, session]) => {
-      if (current) { setExistingAccount(invite.existing_account); setUserActive(session.authenticated); }
+      if (!current) return;
+      if (session.backend_unavailable) {
+        setSessionUnavailable(true);
+        setError("Could not check your workspace session. Try again.");
+        return;
+      }
+      setExistingAccount(invite.existing_account);
+      setUserActive(session.authenticated);
     }).catch((failure) => {
       if (current) setError(failure instanceof Error ? failure.message : "Could not check the invitation.");
     });
     return () => { current = false; };
-  }, []);
+  }, [retry]);
 
   async function accept(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -40,7 +51,7 @@ export function AcceptAdminInvitation() {
     try {
       await acceptAdminInvitation(inviteToken.current, password, existingAccount ? undefined : username);
       inviteToken.current = "";
-      window.location.replace("/admin/login");
+      replacePortal("/admin/login");
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not accept the invitation.");
     } finally {
@@ -67,6 +78,13 @@ export function AcceptAdminInvitation() {
       subtitle="Confirm the invited account, then sign in through the Admin portal.">
       <div className="space-y-4">
         {error && <p role="alert" className="text-sm text-[var(--accent-danger)]">{error}</p>}
+        {sessionUnavailable && (
+          <button type="button" onClick={() => {
+            setError("");
+            setSessionUnavailable(false);
+            setRetry((n) => n + 1);
+          }}>Retry invitation check</button>
+        )}
         {existingAccount === null && !error && <p role="status" className="text-sm">Checking invitation…</p>}
         {existingAccount !== null && (userActive ? <>
           <p className="text-sm text-[var(--text-secondary)]">Sign out of your current workspace to accept this invitation.</p>

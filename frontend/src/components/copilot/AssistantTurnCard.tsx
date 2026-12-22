@@ -23,7 +23,8 @@ export function AssistantTurnCard({
   onSelectChip,
   onInspectProvenance,
 }: AssistantTurnCardProps) {
-  const hasChart = Boolean(turn.visualization?.vega_lite_spec);
+  const blocked = turn.status === "blocked" || (turn.safetyGate?.passed === false && turn.safetyGate.level !== "LLM_ROUTER");
+  const hasChart = !blocked && Boolean(turn.visualization?.vega_lite_spec);
   const [preferredView, setViewMode] = useState<"chart" | "table">("chart");
   const viewMode = hasChart ? preferredView : "table";
 
@@ -43,7 +44,7 @@ export function AssistantTurnCard({
   }
 
   const isStreaming = turn.status === "streaming";
-  const hasRows = Boolean(turn.visualization?.rows?.length);
+  const hasRows = !blocked && Boolean(turn.visualization?.rows?.length);
   const narration = turn.content || (turn.status === "error" ? turn.safetyGate?.reason : undefined);
 
   return (
@@ -64,12 +65,12 @@ export function AssistantTurnCard({
       />
 
       {/* Safety Block Card */}
-      {turn.status === "blocked" && turn.safetyGate && !turn.safetyGate.passed && (
+      {blocked && (
         <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 p-3.5 text-xs text-[var(--accent-danger)]">
           <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="space-y-1">
             <div className="font-semibold">Execution Guardrail Triggered</div>
-            <div>{turn.safetyGate.reason || turn.content}</div>
+            <div>{turn.safetyGate?.reason || turn.content || "This request was blocked by workspace policy."}</div>
           </div>
         </div>
       )}
@@ -94,7 +95,7 @@ export function AssistantTurnCard({
       )}
 
       {/* Streamed Analyst Narration */}
-      {narration && turn.status !== "blocked" && (
+      {narration && !blocked && (
         <div className="text-sm leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
           {narration}
           {isStreaming && (
@@ -113,7 +114,7 @@ export function AssistantTurnCard({
       )}
 
       {/* KPI Bento Strip */}
-      {turn.visualization?.kpi_cards?.length ? (
+      {!blocked && turn.visualization?.kpi_cards?.length ? (
         <KpiBentoGrid cards={turn.visualization.kpi_cards} />
       ) : null}
 

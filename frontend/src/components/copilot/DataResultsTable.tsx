@@ -75,7 +75,10 @@ export function DataResultsTable({ columns, rows, columnSorting, showSearch = tr
           <input
             type="text"
             value={globalFilter}
-            onChange={(e) => setGlobalFilter(e.target.value)}
+            onChange={(e) => {
+              table.setPageIndex(0);
+              setGlobalFilter(e.target.value);
+            }}
             placeholder="Filter rows..."
             aria-label="Filter result rows"
             className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] py-1.5 pl-8 pr-3 text-xs outline-none focus:border-[var(--accent-primary)]"
@@ -109,6 +112,11 @@ export function DataResultsTable({ columns, rows, columnSorting, showSearch = tr
             ))}
           </thead>
           <tbody className="divide-y divide-[var(--border-subtle)] font-mono">
+            {table.getFilteredRowModel().rows.length === 0 && (
+              <tr><td colSpan={columns.length} className="py-3 text-center text-[var(--text-muted)]">
+                No matching rows. Clear the filter to see all results.
+              </td></tr>
+            )}
             {table.getRowModel().rows.map((row) => (
               <tr key={row.id} className="transition hover:bg-[var(--bg-elevated)]">
                 {row.getVisibleCells().map((cell) => (
