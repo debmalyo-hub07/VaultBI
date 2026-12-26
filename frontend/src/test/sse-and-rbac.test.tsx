@@ -208,7 +208,7 @@ describe("SSE Parser, Portal Isolation & Least-Disclosure UI", () => {
     const history = await screen.findByRole("button", { name: "Recent decisions (1)" });
     fireEvent.click(history);
     fireEvent.click(screen.getByText("Review evidence"));
-    expect(screen.getByText("synthetic-receipt-1")).toBeVisible();
+    await waitFor(() => expect(screen.getByText("synthetic-receipt-1")).toBeVisible());
   });
 
   it("keeps drafted questions available when the workspace has no model", async () => {
@@ -364,7 +364,8 @@ describe("SSE Parser, Portal Isolation & Least-Disclosure UI", () => {
     const send = screen.getByRole("button", { name: "Send test code" });
     await waitFor(() => expect(send).toBeEnabled());
     fireEvent.click(send);
-    expect((await screen.findByText(result)).closest('[role="status"]')).toBeVisible();
+    // The panel can render its text before its entrance animation becomes visible.
+    await waitFor(() => expect(screen.getByText(result).closest('[role="status"]')).toBeVisible());
     expect(sendAdminTestOtp).toHaveBeenCalledWith("admin@example.test");
   });
 
@@ -375,7 +376,7 @@ describe("SSE Parser, Portal Isolation & Least-Disclosure UI", () => {
       email_otp_status: { ...telemetry.email_otp_status, provider: "gmail_api", configured: false, sender_email: "" },
     });
     render(<GovernanceAuditPanel defaultEmail="admin@example.test" />);
-    expect(await screen.findByText(/set the Gmail sender address/i)).toBeVisible();
+    await waitFor(() => expect(screen.getByText(/set the Gmail sender address/i)).toBeVisible());
     expect(screen.getByRole("button", { name: "Send test code" })).toBeDisabled();
     expect(sendAdminTestOtp).not.toHaveBeenCalled();
   });
