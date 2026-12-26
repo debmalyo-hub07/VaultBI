@@ -1,16 +1,19 @@
 /** @jest-environment node */
 import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
+import { hasEntry } from "@/lib/admin-entry";
 import { resolvePortalSession, redirectActivePortal } from "@/lib/server-session";
 
 jest.mock("next/headers", () => ({ cookies: jest.fn(), headers: jest.fn() }));
 jest.mock("next/navigation", () => ({ redirect: jest.fn() }));
+jest.mock("@/lib/admin-entry", () => ({ entryCookie: "vaultbi_entry", hasEntry: jest.fn(async () => true) }));
 
 const upstream = jest.fn();
 const oldFetch = globalThis.fetch;
 function jar(...names: string[]) {
   (cookies as jest.Mock).mockResolvedValue({
     has: (name: string) => names.includes(name),
+    get: (name: string) => names.includes(name) ? { value: "test" } : undefined,
     getAll: () => names.map(name => ({ name, value: "test" })),
   });
 }
@@ -81,6 +84,14 @@ it.each([[401, "unauthenticated"], [503, "backend_unavailable"]])("distinguishes
     .mockResolvedValueOnce(new Response(null, { status }));
   expect(await resolvePortalSession("user", true)).toMatchObject({ status: expected });
   expect(upstream.mock.lastCall[0]).toMatch(/auth\/refresh$/);
+});
+
+it("keeps public pages usable after private access expires", async () => {
+  jar("admin_access_token");
+  jest.mocked(hasEntry).mockResolvedValueOnce(false);
+  await redirectActivePortal("admin");
+  expect(redirect).not.toHaveBeenCalled();
+  expect(upstream).not.toHaveBeenCalled();
 });
 
 it("redirects an active administrator to the console", async () => {

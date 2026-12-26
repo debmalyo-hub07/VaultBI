@@ -1,5 +1,5 @@
 // Use a full document load to discard cached state across portal changes.
-export function replacePortal(path: "/admin" | "/workspace" | "/admin/login") {
+export function replacePortal(path: "/admin" | "/workspace" | "/admin/login" | "/admin/invitations") {
   window.location.replace(path);
 }
 

@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import { entryHeader } from "./admin-entry";
 import { FASTAPI_INTERNAL_URL, refreshBackendSession, type Portal } from "./portal-refresh";
 
 export function filterCookiesForPortal(
@@ -31,12 +32,25 @@ function sessionCookies(raw: string | null): string | null {
 }
 
 function permittedOrigin(req: NextRequest): boolean {
+  if (req.method === "GET" || req.method === "HEAD") return true;
   const site = req.headers.get("sec-fetch-site");
-  return req.method === "GET" || req.method === "HEAD" || !site || site === "same-origin" || site === "none";
+  if (site !== null && site !== "same-origin") return false;
+  const origin = req.headers.get("origin");
+  if (origin === null) return site === "same-origin";
+  const host = req.headers.get("host");
+  // Next normalizes 127.0.0.1 to localhost. Keep the two browser origins distinct.
+  if (req.nextUrl.hostname === "localhost" && host?.split(":")[0] === "127.0.0.1") {
+    return site === "same-origin" && origin === req.nextUrl.protocol + "//" + host;
+  }
+  if (origin === req.nextUrl.origin) return true;
+  // Next can normalize the internal URL behind a TLS-terminating proxy.
+  return site === "same-origin" && !!host && origin === `https://${host}`;
 }
 
 function requestDenied(): Response {
-  return Response.json({ detail: "Request is outside this portal." }, { status: 403 });
+  return Response.json({ detail: "Request is outside this portal." }, {
+    status: 403, headers: { "Cache-Control": "private, no-store" },
+  });
 }
 
 async function requestWithSession(
@@ -103,9 +117,9 @@ export async function forwardBackendRequest(
 
   try {
     const { upstream, rotatedCookies } = await requestWithSession(
-      targetUrl, { method, body, signal: req.signal, redirect: googleCallback ? "manual" : undefined }, forwardHeaders, portal,
+      targetUrl, { method, body, signal: req.signal, redirect: googleCallback ? "manual" : "error" }, forwardHeaders, portal,
       ["chat", "bi", "admin"].includes(namespace) || (namespace === "auth" &&
-        (["activity", "profile"].includes(authPortal === "admin" ? authAction : authPortal) ||
+        (["activity", "profile", "security"].includes(authPortal === "admin" ? authAction : authPortal) ||
           (googleAuth && ["account", "start", "password"].includes(authAction)))),
     );
 
@@ -114,6 +128,7 @@ export async function forwardBackendRequest(
       "content-type",
       "content-disposition",
       "x-export-sha256",
+      "retry-after",
       "cache-control",
     ];
     for (const key of passthroughKeys) {
@@ -141,6 +156,15 @@ export async function forwardBackendRequest(
     }
 
     const payload = await upstream.arrayBuffer();
+    if (method === "POST" && upstream.ok) {
+      const path = pathSegments.join("/");
+      const logout = portal === "admin" && path === "auth/admin/logout";
+      const accepted = portal === "user" && path === "auth/admin-invitation/accept";
+      if (accepted || logout) {
+        const cookie = await entryHeader(req, logout);
+        if (cookie) outHeaders.append("set-cookie", cookie);
+      }
+    }
     return new Response(payload, {
       status: upstream.status,
       headers: outHeaders,
@@ -165,11 +189,11 @@ export async function streamPortalChat(
     const requestHeaders = new Headers({ "Content-Type": "application/json", "X-VaultBI-Portal": portal });
     if (cookieHeader) requestHeaders.set("cookie", cookieHeader);
     const { upstream, rotatedCookies } = await requestWithSession(
-      `${FASTAPI_INTERNAL_URL}/api/v1/chat/stream`, { method: "POST", body, signal: req.signal },
+      `${FASTAPI_INTERNAL_URL}/api/v1/chat/stream`, { method: "POST", body, signal: req.signal, redirect: "error" },
       requestHeaders, portal, true,
     );
 
-    const headers = new Headers();
+    const headers = new Headers({ "Cache-Control": "private, no-store, no-transform" });
     for (const cookie of rotatedCookies) headers.append("Set-Cookie", cookie);
     if (!upstream.ok || !upstream.body) {
       const errText = await upstream.text();
@@ -181,7 +205,6 @@ export async function streamPortalChat(
     }
 
     headers.set("Content-Type", "text/event-stream; charset=utf-8");
-    headers.set("Cache-Control", "no-cache, no-transform");
     headers.set("X-Accel-Buffering", "no");
     headers.set("x-vercel-ai-ui-message-stream", upstream.headers.get("x-vercel-ai-ui-message-stream") ?? "v1");
     return new Response(upstream.body, {

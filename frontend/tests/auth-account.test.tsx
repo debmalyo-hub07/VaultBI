@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { GoogleAccountControls } from "@/components/auth/GoogleAccountControls";
+import { AdminSecurity } from "@/components/auth/AdminSecurity";
 import { AccountProfile } from "@/components/auth/AccountProfile";
 import { AcceptAdminInvitation } from "@/components/auth/AcceptAdminInvitation";
 import { replacePortal } from "@/lib/auth-navigation";
@@ -87,7 +88,8 @@ it.each([true, false])("edits and discards the correct portal's profile (admin=%
   const url = admin ? "/api/admin/auth/admin/profile" : auth + "profile";
   const current = { ...profile, role: admin ? "admin" : profile.role };
   reply(url, current);
-  if (!admin) reply(google + "account", { enabled: false });
+  if (admin) reply("/api/admin/auth/admin/security", { sessions: [], events: [] });
+  else reply(google + "account", { enabled: false });
   render(<AccountProfile admin={admin} />);
   const input = await screen.findByLabelText("Display name");
   expect(screen.getByText("Verified")).toBeInTheDocument();
@@ -123,15 +125,16 @@ it("allows retry on profile load and preserves unsaved changes after a rejected 
 });
 
 function invitation() {
-  history.replaceState(null, "", "/admin/accept-invitation#" + token);
+  history.replaceState(null, "", "/join#" + token);
   render(<AcceptAdminInvitation />);
   expect(location.hash).toBe("");
 }
 
 it.each(["", "#invalid"])("rejects a missing or malformed invitation locally (%s)", hash => {
-  history.replaceState(null, "", "/admin/accept-invitation" + hash);
+  history.replaceState(null, "", "/join" + hash);
   render(<AcceptAdminInvitation />);
   expect(screen.getByRole("alert")).toHaveTextContent("Open the invitation");
+  expect(screen.queryByText(/admin/i)).toBeNull();
   expect(request).not.toHaveBeenCalled();
   expect(location.hash).toBe("");
 });
@@ -187,4 +190,28 @@ it("requires successful workspace logout, then lets an invited existing account 
   fireEvent.click(button("Accept invitation"));
   await waitFor(() => expect(replacePortal).toHaveBeenCalledWith("/admin/login"));
   expect(bodies(accept)).toEqual(Array(2).fill({ token, password: pass }));
+});
+
+it("keeps this session and asks for a password before revoking other sessions", async () => {
+  const url = "/api/admin/auth/admin/security";
+  const created = "2026-01-01T10:00:00Z";
+  const current = { id: "here", device: "Chrome", created, current: true };
+  reply(url, { sessions: [current, { id: "other", device: "Edge", created, current: false }], events: [] });
+  render(<AdminSecurity />);
+  expect(await screen.findByText(/This session/)).toBeInTheDocument();
+  expect(screen.getAllByText("End session")).toHaveLength(1);
+  fireEvent.click(screen.getByText("End session"));
+  fill("Current password", pass);
+  reply(url + "/revoke", { detail: "Denied" }, 403);
+  fireEvent.click(button("Confirm sign-out"));
+  expect(await screen.findByRole("status")).toHaveTextContent("Could not end");
+  expect(screen.getByLabelText("Current password")).toHaveValue("");
+  expect(bodies(url + "/revoke")[0]).toEqual({ password: pass, session_id: "other" });
+  fireEvent.click(button("End all other sessions"));
+  fill("Current password", pass);
+  reply(url + "/revoke", { revoked: 1 });
+  reply(url, { sessions: [current], events: [] });
+  fireEvent.click(button("Confirm sign-out"));
+  await waitFor(() => expect(screen.queryByText("End session")).toBeNull());
+  expect(bodies(url + "/revoke")[1]).toEqual({ password: pass });
 });

@@ -1,4 +1,5 @@
 import { cache } from "react";
+import { entryCookie, hasEntry } from "./admin-entry";
 import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { FASTAPI_INTERNAL_URL, refreshBackendSession } from "./portal-refresh";
@@ -66,6 +67,7 @@ export const resolvePortalSession = cache(async function resolvePortalSession(
     if (portal === "admin") {
       const statusRes = await fetch(`${FASTAPI_INTERNAL_URL}/api/v1/auth/admin/status`, {
         method: "GET",
+        redirect: "error",
         cache: "no-store",
       });
       if (!statusRes.ok) {
@@ -83,6 +85,7 @@ export const resolvePortalSession = cache(async function resolvePortalSession(
 
     const meRes = await fetch(`${FASTAPI_INTERNAL_URL}${mePath}`, {
       method: "GET",
+      redirect: "error",
       headers: { cookie: cookieHeader },
       cache: "no-store",
     });
@@ -133,6 +136,7 @@ export async function redirectActivePortal(portal: "admin" | "user") {
   const jar = await cookies();
   const prefix = portal === "admin" ? "admin_" : "";
   if (!jar.has(`${prefix}access_token`) && !jar.has(`${prefix}refresh_token`)) return;
+  if (portal === "admin" && !(await hasEntry(jar.get(entryCookie)?.value))) return;
   const destination = portal === "admin" ? "/admin" : "/workspace";
   const session = await resolvePortalSession(portal);
   if (session.status === "authenticated") redirect(destination);

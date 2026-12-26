@@ -57,7 +57,7 @@ export function PromptComposer({
     : models === null ? "Loading models…"
     : "No model enabled";
   const modelStatus = modelLoadFailed ? "The model list couldn’t be loaded. You can keep editing your draft."
-    : models?.length === 0 ? "You can draft a question now. A workspace administrator can enable a planning model for analysis."
+    : models?.length === 0 ? "You can draft a question now. Analysis will be available when a planning model is enabled."
     : null;
 
   useEffect(() => {

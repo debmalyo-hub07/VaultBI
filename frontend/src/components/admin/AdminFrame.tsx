@@ -71,7 +71,7 @@ export function AdminFrame({ adminUser, children }: AdminFrameProps) {
     setLogoutError("");
     try {
       await logoutAdminAccount();
-      window.location.replace("/admin/login");
+      window.location.replace("/");
     } catch {
       setLogoutError("Sign-out failed. Try again.");
     }

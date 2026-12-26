@@ -2,7 +2,6 @@
 
 import { replacePortal } from "@/lib/auth-navigation";
 
-import Link from "next/link";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { acceptAdminInvitation, fetchInvitationDetails, fetchSession, logoutAccount } from "@/lib/api-client";
 import { AuthPortalShell } from "./AuthPortalShell";
@@ -74,8 +73,9 @@ export function AcceptAdminInvitation() {
   }
 
   return (
-    <AuthPortalShell mode="verify" title="Accept admin invitation"
-      subtitle="Confirm the invited account, then sign in through the Admin portal.">
+    <AuthPortalShell mode="verify" title={existingAccount === null ? "Workspace invitation" : "Accept admin invitation"}
+      subtitle={existingAccount === null ? "Use the private invitation sent to your email."
+        : "Confirm the invited account, then sign in through the Admin portal."}>
       <div className="space-y-4">
         {error && <p role="alert" className="text-sm text-[var(--accent-danger)]">{error}</p>}
         {sessionUnavailable && (
@@ -107,7 +107,6 @@ export function AcceptAdminInvitation() {
             {busy ? "Accepting…" : "Accept invitation"}
           </button>
         </form>)}
-        <Link href="/admin/login" className="text-xs text-[var(--accent-primary)] underline">Admin sign-in</Link>
       </div>
     </AuthPortalShell>
   );

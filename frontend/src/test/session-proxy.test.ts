@@ -9,12 +9,59 @@ jest.mock("@/lib/server-session", () => ({ resolvePortalSession: jest.fn() }));
 
 afterEach(() => jest.restoreAllMocks());
 
+it.each<HeadersInit>([
+  {}, { origin: "null" }, { origin: "https://other.example.test" },
+  { "sec-fetch-site": "cross-site" }, { "sec-fetch-site": "same-site" },
+  { "sec-fetch-site": "same-origin", origin: "https://other.example.test" },
+])("rejects untrusted writes before forwarding cookies or request bodies (%j)", async (headers) => {
+  const upstream = jest.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected dispatch"));
+  const request = new NextRequest("https://app.example.test/api/proxy/auth/login", { method: "POST", headers });
+  expect((await forwardBackendRequest(request, ["auth", "login"], "user")).status).toBe(403);
+  expect((await streamPortalChat(request, "admin")).status).toBe(403);
+  expect(upstream).not.toHaveBeenCalled();
+});
+
+it("allows a same-origin write without fetch metadata and refuses upstream redirects", async () => {
+  const upstream = jest.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ ok: true }));
+  const request = new NextRequest("https://app.example.test/api/proxy/auth/logout", {
+    method: "POST", headers: { origin: "https://app.example.test" },
+  });
+  const response = await forwardBackendRequest(request, ["auth", "logout"], "user");
+  expect(response.status).toBe(200);
+  expect(upstream.mock.calls[0][1]?.redirect).toBe("error");
+});
+
+it("preserves the password retry interval while preventing cached sign-in responses", async () => {
+  jest.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json(
+    { detail: "Too many sign-in attempts." }, { status: 429, headers: { "Retry-After": "30" } },
+  ));
+  const request = new NextRequest("https://app.example.test/api/admin/auth/admin/login", {
+    method: "POST", headers: { origin: "https://app.example.test" },
+  });
+  const response = await forwardBackendRequest(request, ["auth", "admin", "login"], "admin");
+  expect(response.status).toBe(429);
+  expect(response.headers.get("retry-after")).toBe("30");
+  expect(response.headers.get("cache-control")).toBe("private, no-store");
+});
+
+it("keeps a same-origin chat stream private behind an HTTPS proxy", async () => {
+  const upstream = jest.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response("data: done\n\n"));
+  const request = new NextRequest("http://localhost:3000/api/proxy/chat/stream", {
+    method: "POST",
+    headers: { host: "pilot.example.test", origin: "https://pilot.example.test", "sec-fetch-site": "same-origin" },
+  });
+  const result = await streamPortalChat(request, "user");
+  expect(result.status).toBe(200);
+  expect(result.headers.get("cache-control")).toContain("private, no-store");
+  expect(upstream.mock.calls[0][1]?.redirect).toBe("error");
+});
+
 it("forwards the Google callback without putting the code in the backend URL", async () => {
   const upstream = jest.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(null, {
     status: 303, headers: { location: "/workspace", "set-cookie": "access_token=synthetic; Path=/; HttpOnly" },
   }));
   const request = new NextRequest("https://app.example.test/api/proxy/auth/google/callback?code=synthetic&state=test", {
-    headers: { cookie: "vaultbi_google_oauth=signed.state; third_party=ignore" },
+    headers: { "sec-fetch-site": "cross-site", cookie: "vaultbi_google_oauth=signed.state; third_party=ignore" },
   });
   const result = await forwardBackendRequest(request, ["auth", "google", "callback"], "user");
   expect(upstream.mock.calls[0][0]).toMatch(/\/auth\/google\/callback$/);
@@ -75,7 +122,7 @@ it("does not renew the session after a role-based denial", async () => {
     new Response(JSON.stringify({ detail: "Forbidden" }), { status: 403 }),
   );
   const request = new NextRequest("http://localhost/api/proxy/chat/stream", {
-    method: "POST", headers: { cookie: "access_token=active; refresh_token=held" },
+    method: "POST", headers: { "sec-fetch-site": "same-origin", cookie: "access_token=active; refresh_token=held" },
     body: JSON.stringify({ question: "Show settlements" }),
   });
   expect((await streamPortalChat(request, "user")).status).toBe(403);
@@ -87,7 +134,7 @@ it("reports a transient refresh failure to the admin activity handler as an outa
     .mockResolvedValueOnce(new Response(null, { status: 401 }))
     .mockResolvedValueOnce(new Response(null, { status: 503 }));
   const request = new NextRequest("https://app.example.test/api/admin/auth/admin/activity", {
-    method: "POST", headers: { cookie: "admin_access_token=expired; admin_refresh_token=held" },
+    method: "POST", headers: { "sec-fetch-site": "same-origin", cookie: "admin_access_token=expired; admin_refresh_token=held" },
   });
   const response = await forwardBackendRequest(request, ["auth", "admin", "activity"], "admin");
   expect(response.status).toBe(502);

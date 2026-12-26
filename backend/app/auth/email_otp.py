@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import base64
 import logging
+import sys
 from dataclasses import dataclass
 from email.message import EmailMessage
 from typing import Protocol
 
 import httpx
 
-from app.auth.email_templates import SENDER_NAME, EmailContent, invitation_message, otp_message
+from app.auth.email_templates import SENDER_NAME, EmailContent, blocked_signin_message, invitation_message, otp_message
 from app.config import CONSOLE_OTP_ENVIRONMENTS, Settings
 
 logger = logging.getLogger("fintech_bi.email_otp")
@@ -35,8 +36,12 @@ class EmailOtpSender(Protocol):
         otp_code: str,
         expires_minutes: int,
         role_change: bool = False,
+        admin_login: bool = False,
     ) -> str:
         """Deliver a 1-time verification code and return a provider receipt ID."""
+
+    def send_security_alert(self, *, to_email: str) -> None:
+        """Notify the account owner when a sign-in code is locked."""
 
     def send_admin_invitation(self, *, to_email: str, link: str) -> None:
         """Deliver an administrator invitation to the intended email address."""
@@ -60,21 +65,26 @@ class ConsoleEmailOtpSender:
         otp_code: str,
         expires_minutes: int,
         role_change: bool = False,
+        admin_login: bool = False,
     ) -> str:
         masked = _mask_email(to_email)
         purpose = "DEV ROLE CHANGE OTP" if role_change else "DEV EMAIL OTP"
-        banner = f"[{purpose}] to={masked} user={username} otp={otp_code} (expires in {expires_minutes}m)"
-        logger.warning(banner)
-        logging.getLogger("uvicorn.error").info(banner)
-        print(f"\n{banner}\n", flush=True)
+        # Only a developer at an interactive terminal should receive the code.
+        if sys.stdout is not None and sys.stdout.isatty():
+            print(f"[{purpose}] to={masked} otp={otp_code} (expires in {expires_minutes}m)", flush=True)
+        else:
+            raise EmailDeliveryError("Console OTP delivery requires an interactive terminal.")
         return f"console:{masked}"
+
+    def send_security_alert(self, *, to_email: str) -> None:
+        logger.info("Sign-in challenge locked.")
 
     def send_admin_invitation(self, *, to_email: str, link: str) -> None:
         # The authorized operator receives the development link in the UI.
         logger.info("Administrator invitation prepared for %s", _mask_email(to_email))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class GmailRestOtpSender:
     """Send 1-time OTPs over HTTPS port 443 using Google Cloud Console OAuth + Gmail REST API."""
 
@@ -94,7 +104,7 @@ class GmailRestOtpSender:
                 "grant_type": "refresh_token",
             },
         )
-        if resp.status_code >= 400:
+        if not 200 <= resp.status_code < 300:
             raise EmailDeliveryError(f"Gmail OAuth token refresh failed ({resp.status_code}).")
         token = resp.json().get("access_token")
         if not token:
@@ -109,14 +119,19 @@ class GmailRestOtpSender:
         otp_code: str,
         expires_minutes: int,
         role_change: bool = False,
+        admin_login: bool = False,
     ) -> str:
         message = otp_message(
             username=username,
             otp_code=otp_code,
             expires_minutes=expires_minutes,
             role_change=role_change,
+            admin_login=admin_login,
         )
         return self._send(to_email, message)
+
+    def send_security_alert(self, *, to_email: str) -> None:
+        self._send(to_email, blocked_signin_message())
 
     def send_admin_invitation(self, *, to_email: str, link: str) -> None:
         self._send(to_email, invitation_message(link))
@@ -139,13 +154,13 @@ class GmailRestOtpSender:
                 headers={"Authorization": f"Bearer {access_token}"},
                 json={"raw": encoded_raw},
             )
-            if resp.status_code >= 400:
+            if not 200 <= resp.status_code < 300:
                 raise EmailDeliveryError(f"Gmail REST send failed ({resp.status_code}).")
             msg_id = resp.json().get("id", "sent")
             return f"gmail:{msg_id}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class BrevoRestOtpSender:
     """Send 1-time OTPs over HTTPS port 443 using Brevo v3 transactional API."""
 
@@ -162,14 +177,19 @@ class BrevoRestOtpSender:
         otp_code: str,
         expires_minutes: int,
         role_change: bool = False,
+        admin_login: bool = False,
     ) -> str:
         message = otp_message(
             username=username,
             otp_code=otp_code,
             expires_minutes=expires_minutes,
             role_change=role_change,
+            admin_login=admin_login,
         )
         return self._send(to_email, message, username)
+
+    def send_security_alert(self, *, to_email: str) -> None:
+        self._send(to_email, blocked_signin_message())
 
     def send_admin_invitation(self, *, to_email: str, link: str) -> None:
         self._send(to_email, invitation_message(link))
@@ -195,7 +215,7 @@ class BrevoRestOtpSender:
                     "htmlContent": message.html,
                 },
             )
-            if resp.status_code >= 400:
+            if not 200 <= resp.status_code < 300:
                 raise EmailDeliveryError(f"Brevo REST send failed ({resp.status_code}).")
             msg_id = resp.json().get("messageId", "sent")
             return f"brevo:{msg_id}"

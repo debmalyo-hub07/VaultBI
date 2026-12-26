@@ -326,7 +326,7 @@ export function WorkspaceShell({
     if (!selectedModel) {
       setContextNotice(modelLoadFailed ? "Reload the model list to run an analysis."
         : models === null ? "The workspace is still loading its model list."
-        : "A workspace administrator can enable a planning model for this pilot.");
+        : "Analysis will be available when a planning model is enabled.");
       return false;
     }
     setActiveTab("copilot");

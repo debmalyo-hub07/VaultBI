@@ -63,7 +63,7 @@ it.each([Login, Signup])("returns a signed-in user to the workspace from %p", as
 
 it.each([
   { admin: false, path: auth + "login", target: "/workspace", name: "Sign In" },
-  { admin: true, path: "/api/admin/auth/admin/login", target: "/admin", name: "Open Admin Console" },
+  { admin: true, path: "/api/admin/auth/admin/login", target: "/admin", name: "Continue with password" },
 ])("keeps $target credentials and redirects portal-specific on rejection and retry", async ({admin, path, target, name}) => {
   if (admin) reply("/api/admin/session", { authenticated: false, admin_exists: true });
   else publicEntry();
@@ -75,8 +75,22 @@ it.each([
   fireEvent.click(button(name));
   expect(await screen.findByRole("alert")).toHaveTextContent("Credentials rejected");
   expect(replacePortal).not.toHaveBeenCalled();
-  reply(path, { status: "ok" });
+  reply(path, admin ? { status: "verification_required", challenge_id: "synthetic", minutes: 5 } : { status: "ok" });
   fireEvent.click(button(name));
+  if (admin) {
+    await screen.findByLabelText("Sign-in code");
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    expect(replacePortal).not.toHaveBeenCalled();
+    fill("Sign-in code", "123456");
+    const verify = "/api/admin/auth/admin/verify-login";
+    reply(verify, { detail: "Code expired" }, 401);
+    fireEvent.click(button("Verify and sign in"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Code expired");
+    expect(replacePortal).not.toHaveBeenCalled();
+    reply(verify, { status: "authenticated" });
+    fireEvent.click(button("Verify and sign in"));
+    expect(bodies(verify)[0]).toEqual({ challenge_id: "synthetic", code: "123456" });
+  }
   await waitFor(() => expect(replacePortal).toHaveBeenCalledWith(target));
   expect(bodies(path)).toEqual(Array(2).fill({ identifier: "member", password: pass }));
 });

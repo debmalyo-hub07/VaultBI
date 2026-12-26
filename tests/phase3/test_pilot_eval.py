@@ -18,6 +18,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from unittest.mock import Mock
 
 import httpx
+import admin_flow
 import pytest
 from fastapi.testclient import TestClient
 
@@ -127,7 +128,7 @@ def _scripted_provider(request: httpx.Request) -> httpx.Response:
 def _session(app, role, username):
     client = TestClient(app)
     path = "/api/v1/auth/admin/login" if role == "admin" else "/api/v1/auth/login"
-    response = client.post(path, json={"identifier": username, "password": _PASSWORD})
+    response = admin_flow.login(client, path, {"identifier": username, "password": _PASSWORD})
     assert response.status_code == 200, response.text
     return client
 
@@ -433,7 +434,7 @@ async def test_concurrent_pooled_chat():
             client = clients[key] = await stack.enter_async_context(httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=worker), base_url="https://testserver"))
             path = "/api/v1/auth/admin/login" if role == "admin" else "/api/v1/auth/login"
-            response = await client.post(path, json={"identifier": name, "password": _PASSWORD})
+            response = await admin_flow.async_login(client, path, {"identifier": name, "password": _PASSWORD})
             assert response.status_code == 200
         app.dependency_overrides[get_settings_dep] = lambda: settings
 
@@ -722,9 +723,7 @@ def test_synthetic_pilot_matrix() -> None:
                 neighbor_name, _ = users[other_tenant, role]
                 login_path = "/api/v1/auth/admin/login" if role == "admin" else "/api/v1/auth/login"
                 with TestClient(app) as wrong_tenant:
-                    denied_login = wrong_tenant.post(
-                        login_path, json={"identifier": neighbor_name, "password": _PASSWORD},
-                    )
+                    denied_login = wrong_tenant.post(login_path, json={"identifier": neighbor_name, "password": _PASSWORD})
                     boundary_checks.append((role, "other_tenant_login", denied_login.status_code == 401))
                 with _session(apps[other_tenant], role, neighbor_name) as neighbor:
                     boundary_checks.append((

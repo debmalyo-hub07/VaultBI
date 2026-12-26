@@ -123,9 +123,9 @@ it("clears the old identity's digits when switching to manual email and validate
   fireEvent.click(button("Resend Code"));
   expect(request).not.toHaveBeenCalled();
   fill("Account Email", address);
-  reply(resend, { otp_delivery: "brevo" });
+  reply(resend, { status: "requested" });
   fireEvent.click(button("Resend Code"));
-  expect(await screen.findByRole("status")).toHaveTextContent("fresh");
+  expect(await screen.findByRole("status")).toHaveTextContent("If this address needs verification");
   expect(bodies(resend)).toEqual([{ email: address }]);
   paste("123456");
   fill("Account Email", "other@example.test");

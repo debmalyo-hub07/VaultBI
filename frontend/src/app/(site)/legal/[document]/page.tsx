@@ -9,7 +9,7 @@ const DOCUMENTS = {
     title: "Terms of use",
     description: "Draft terms for evaluating VaultBI with synthetic financial data.",
     sections: [
-      { title: "Pilot access", body: "Use a pilot workspace you are authorized to access. Keep your sign-in credentials and verification codes private, and ask your workspace administrator to report suspected account misuse." },
+      { title: "Pilot access", body: "Use a pilot workspace you are authorized to access. Keep your sign-in credentials and verification codes private. Report suspected misuse to your workspace contact." },
       { title: "Synthetic data only", body: "Use generated examples. Keep real transaction records, payment card details, confidential information, and secrets out of prompts, imported datasets, and example libraries." },
       { title: "Permitted use", body: "Use Copilot, review controls, and CSV exports within the scope of your assigned role. Access other workspaces and share results only with the appropriate permission." },
       { title: "Review before relying on results", body: "The pilot is intended for workflow evaluation. Check the source, currency, reporting window, and exact values before reusing an analysis. Use a separate approved process for real financial, regulatory, or customer decisions." },
@@ -22,7 +22,7 @@ const DOCUMENTS = {
       { title: "Accounts and verification", body: "VaultBI uses your username and email to establish an account. It stores a password hash, your role and workspace, and records that support verification and session management. A configured email delivery service may receive your address and verification message." },
       { title: "Queries and audit records", body: "The application stores screened conversation messages, saved analysis context, and audit records. Those records can include execution details and saved result snapshots. Resetting context clears the active analysis context. The conversation remains visible to its authorized owner." },
       { title: "Optional model processing", body: "Remote planning is disabled by default. For approved synthetic workspaces, the configured provider may receive screened question text, bounded conversation context, and a description of permitted data sources for query planning." },
-      { title: "Session cookies and theme preference", body: "VaultBI uses separate HttpOnly session cookies for the user and admin portals. The theme choice is stored in your browser’s local storage." },
+      { title: "Session cookies and theme preference", body: "VaultBI uses HttpOnly cookies to keep sign-in sessions separate. The theme choice is stored in your browser’s local storage." },
       { title: "Retention and inquiries", body: "The deployment operator should publish the applicable retention periods, service providers, and privacy contact before broader use. For a pilot account or data request, use the contact who arranged your workspace access." },
     ],
   },
