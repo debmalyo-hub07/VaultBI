@@ -6,7 +6,7 @@ export function otpDeliveryStatus(status: AdminTelemetryPayload["email_otp_statu
       return {
         label: "Development console",
         detail: status.configured
-          ? "Test codes appear in server logs. Configure Gmail API or Brevo for inbox delivery."
+          ? "Test codes require an interactive terminal. Configure Gmail API or Brevo for inbox delivery."
           : "Console delivery is available only in development and test.",
       };
     case "gmail_api":

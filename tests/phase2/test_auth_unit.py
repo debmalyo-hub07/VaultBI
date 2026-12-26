@@ -81,6 +81,10 @@ def test_jwt_roundtrip_and_tamper_rejection() -> None:
 
     with pytest.raises(jwt.PyJWTError):
         decode_access_token(token, secret_key="b" * 32)
+    for claim in ("exp", "iat", "sub", "tenant_id", "portal", "jti"):
+        incomplete = {k: v for k, v in decoded.items() if k != claim}
+        with pytest.raises(jwt.MissingRequiredClaimError):
+            decode_access_token(jwt.encode(incomplete, "a" * 32, algorithm="HS256"), secret_key="a" * 32)
 
 
 def test_4_role_rbac_capabilities_enforced_deterministically() -> None:
@@ -147,7 +151,7 @@ def test_console_otp_is_blocked_in_hosted_environments(monkeypatch: pytest.Monke
     monkeypatch.setenv("APP_ENV", app_env)
     with pytest.raises(RuntimeError, match="only in development and test"):
         get_settings()
-    hosted_settings = replace(settings, app_env=app_env)
+    hosted_settings = replace(settings, app_env=app_env, app_public_origin="https://pilot.example.test")
     with pytest.raises(EmailDeliveryError, match="only in development and test"):
         get_email_otp_sender(hosted_settings)
     assert not _otp_provider_health(hosted_settings)["configured"]
@@ -268,9 +272,138 @@ def test_gmail_and_brevo_https_port_443_senders(monkeypatch: pytest.MonkeyPatch)
         brevo_api_key="",
         brevo_sender_email="",
     )
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     assert get_email_otp_sender(dev_settings).send_otp(
         to_email="alice@example.com", username="alice", otp_code="111222", expires_minutes=10
     ).startswith("console:")
+
+
+def test_console_otp_never_enters_logs_or_redirected_output(monkeypatch, caplog, capsys):
+    sender = ConsoleEmailOtpSender()
+    fields = dict(to_email="alice@example.com", username="private-name", otp_code="654321", expires_minutes=10)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: False)
+    with pytest.raises(EmailDeliveryError, match="interactive terminal"):
+        sender.send_otp(**fields)
+    assert not capsys.readouterr().out
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    sender.send_otp(**fields, role_change=True)
+    output = capsys.readouterr().out
+    assert "654321" in output
+    assert "private-name" not in output and "alice@example.com" not in output
+    assert all(value not in caplog.text for value in ("654321", "private-name", "alice@example.com"))
+
+
+@pytest.mark.parametrize("environment", ["preview", "staging", "production"])
+def test_hosted_settings_require_separate_keys_and_https(monkeypatch, environment):
+    monkeypatch.setenv("APP_ENV", environment)
+    monkeypatch.setenv("EMAIL_OTP_PROVIDER", "brevo")
+    monkeypatch.setenv("COOKIE_SECURE", "false")
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="JWT_SECRET_KEY"):
+        get_settings()
+    monkeypatch.setenv("JWT_SECRET_KEY", "j" * 40)
+    monkeypatch.setenv("OTP_HMAC_SECRET", "j" * 40)
+    with pytest.raises(RuntimeError, match="OTP_HMAC_SECRET"):
+        get_settings()
+    monkeypatch.setenv("OTP_HMAC_SECRET", "o" * 40)
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "http://localhost:3000")
+    with pytest.raises(RuntimeError, match="HTTPS"):
+        get_settings()
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://pilot.example.test")
+    monkeypatch.delenv("BREVO_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="email provider"):
+        get_settings()
+    monkeypatch.setenv("BREVO_API_KEY", "synthetic")
+    monkeypatch.setenv("BREVO_SENDER_EMAIL", "sender@example.test")
+    settings = get_settings()
+    assert settings.cookie_secure and settings.cors_origins == (settings.app_public_origin,)
+    assert settings.jwt_secret_key not in repr(settings) and settings.otp_hmac_secret not in repr(settings)
+    for origin in ("*", "https://*.example.test", "http://localhost:3000", "https://user@example.test"):
+        monkeypatch.setenv("CORS_ORIGINS", origin)
+        with pytest.raises(ValueError):
+            get_settings()
+
+
+@pytest.mark.parametrize("failure", [EmailDeliveryError, httpx.ReadTimeout])
+def test_resend_hides_delivery_errors(monkeypatch, failure):
+    from app.api import auth_routes
+
+    def unavailable(*args, **kwargs):
+        raise failure("private provider details")
+
+    monkeypatch.setattr(auth_routes, "resend_email_otp", unavailable)
+    with pytest.raises(HTTPException) as error:
+        auth_routes.resend_otp_endpoint(
+            auth_routes.ResendOtpRequest(email="test@example.com"),
+            conn=None, settings=get_settings(), otp_sender=ConsoleEmailOtpSender(),
+        )
+    assert error.value.status_code == 502
+    assert "private provider details" not in error.value.detail
+
+
+def test_signup_and_resend_limits_are_independent_and_tenant_scoped(monkeypatch):
+    from app.api import auth_routes
+
+    settings = get_settings()
+    signup = auth_routes.LoginBudget(5, 600)
+    resend = auth_routes.LoginBudget(5, 600)
+    for budget in (signup, resend):
+        for _ in range(5):
+            auth_routes._limit_email(budget, settings, "person@example.test")
+        with pytest.raises(HTTPException) as error:
+            auth_routes._limit_email(budget, settings, " Person@Example.test ")
+        assert error.value.status_code == 429
+        assert 0 < int(error.value.headers["Retry-After"]) <= 600
+        auth_routes._limit_email(budget, replace(settings, default_tenant_id=uuid.uuid4()), "person@example.test")
+        assert "person" not in repr(budget._attempts)
+
+
+def test_login_budget_shares_portals_and_expires(monkeypatch):
+    from unittest.mock import MagicMock
+    from fastapi.testclient import TestClient
+    from app.api import auth_routes
+    from app.main import create_app
+
+    app = create_app()
+    app.dependency_overrides[auth_routes.get_db_conn] = lambda: MagicMock()
+    budget = auth_routes.LoginBudget()
+    monkeypatch.setattr(auth_routes.admin_security, "reserve_shared", lambda conn, key, *_: budget.reserve(key))
+    monkeypatch.setattr(auth_routes, "_assert_no_active_portal_session", lambda *_: None)
+
+    def reject(*args, **kwargs):
+        raise AuthServiceError(401, "Invalid credentials.")
+
+    monkeypatch.setattr(auth_routes, "authenticate_user", reject)
+    client = TestClient(app)
+    def attempt(identifier, admin=False):
+        path = "/api/v1/auth/admin/login" if admin else "/api/v1/auth/login"
+        return client.post(path, json={"identifier": identifier, "password": "synthetic"})
+
+    for _ in range(10):
+        assert attempt("Example@Test.invalid").status_code == 401
+    response = attempt(" example@test.invalid ", admin=True)
+    assert response.status_code == 429 and 0 < int(response.headers["retry-after"]) <= 60
+    assert attempt("different").status_code == 401
+    assert "example" not in repr(budget._attempts)
+    # Use a private clock for the budget without modifying the test client's clock.
+    from types import SimpleNamespace
+    later = auth_routes.time.monotonic() + 61
+    monkeypatch.setattr(auth_routes, "time", SimpleNamespace(monotonic=lambda: later))
+    assert attempt("example@test.invalid", admin=True).status_code == 401
+
+
+def test_private_role_approval_input_not_echoed():
+    from fastapi.testclient import TestClient
+    from app.api.auth_routes import get_current_admin, get_db_conn
+    from app.main import create_app
+
+    app = create_app()
+    app.dependency_overrides[get_current_admin] = lambda: object()
+    app.dependency_overrides[get_db_conn] = lambda: object()
+    response = TestClient(app).patch(f"/api/v1/admin/users/{uuid.uuid4()}/role", json={"code": "private-proof"})
+    assert response.status_code == 422
+    assert "private-proof" not in response.text
 
 
 def test_separated_portal_cookie_isolation_offline() -> None:
@@ -422,3 +555,19 @@ def test_golden_sql_studio_validation_rejects_pans_and_accepts_valid_sql() -> No
     )
     assert slug == "valid-currency-gpv"
     assert "bi_views.v_bi_txn_summary" in norm_sql
+
+
+def test_admin_mail_is_distinct_and_alert_has_no_code():
+    from app.auth.admin_security import deliver
+    from app.auth.email_templates import blocked_signin_message, otp_message
+    from unittest.mock import Mock
+    sender = Mock()
+    user = Mock(email="operator@example.test", username="Tester")
+    deliver(sender, user, "324159", 5)
+    fields = sender.send_otp.call_args.kwargs
+    assert fields.pop("to_email") == user.email
+    message = otp_message(**fields)
+    assert "sign-in" in message.subject and "324159" in message.text
+    assert "password" in message.text
+    alert = blocked_signin_message()
+    assert "blocked" in alert.subject and "324159" not in alert.text + alert.html

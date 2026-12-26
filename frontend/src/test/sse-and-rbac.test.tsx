@@ -348,7 +348,7 @@ describe("SSE Parser, Portal Isolation & Least-Disclosure UI", () => {
   });
 
   it.each([
-    ["console", "", /written to the development server logs/i],
+    ["console", "", /shown in the interactive development terminal/i],
     ["gmail_api", "sender@example.test", /provider accepted.*check the inbox/i],
   ])("reports what the %s verification email test actually did", async (provider, sender, result) => {
     const telemetry = await fetchAdminTelemetry();

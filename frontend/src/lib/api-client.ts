@@ -223,7 +223,7 @@ export async function fetchAdminSession(): Promise<AdminSessionState> {
 }
 
 export async function loginAdminAccount(payload: { identifier: string; password: string }) {
-  return jsonFetch<{ status: string; user: AdminUserRecord }>("/api/admin/auth/admin/login", {
+  return jsonFetch<{ status: "verification_required"; challenge_id: string; minutes: number }>("/api/admin/auth/admin/login", {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -483,4 +483,24 @@ export async function sendAdminTestOtp(toEmail?: string) {
       body: JSON.stringify(toEmail ? { to_email: toEmail } : {}),
     },
   );
+}
+
+export function verifyAdminLogin(challenge_id: string, code: string) {
+  return jsonFetch<{ status: string }>("/api/admin/auth/admin/verify-login", {
+    method: "POST", body: JSON.stringify({ challenge_id, code }),
+  });
+}
+
+export interface SecurityOverview {
+  sessions: { id: string; device: string; created: string; expires: string; current: boolean }[];
+  events: { event: string; device: string; at: string }[];
+}
+const securityPath = "/api/admin/auth/admin/security";
+export function getAdminSecurity() {
+  return jsonFetch<SecurityOverview>(securityPath, { cache: "no-store" });
+}
+export function revokeAdminSessions(password: string, session_id?: string) {
+  return jsonFetch<{ revoked: number }>(securityPath + "/revoke", {
+    method: "POST", body: JSON.stringify({ password, session_id }),
+  });
 }

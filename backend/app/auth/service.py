@@ -52,7 +52,7 @@ class AuthenticatedUser:
     display_name: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class SessionTokens:
     user: AuthenticatedUser
     access_token: str
@@ -301,6 +301,7 @@ def resend_email_otp(
             SELECT user_id, username, email, is_verified
             FROM auth_core.users
             WHERE email_lower = lower(%s) AND tenant_id = %s AND is_active
+            FOR UPDATE
             """,
             (clean_email, settings.default_tenant_id),
         ).fetchone()
@@ -417,8 +418,8 @@ def authenticate_user(
     settings: Settings,
     expected_portal: str = "user",
     browser_binding: str | None = None,
-) -> SessionTokens:
-    """Authenticate username/email + password for a specific portal and issue DB-tracked JWT."""
+) -> SessionTokens | AuthenticatedUser:
+    """Admin password verification alone must never issue a session."""
     clean_id = identifier.strip()
     with conn.transaction():
         row = conn.execute(
@@ -448,8 +449,10 @@ def authenticate_user(
             raise AuthServiceError(403, "Email verification required before login.")
         if expected_portal == "admin" and (user.role != "admin" or not user.admin_allowed):
             raise AuthServiceError(403, "Admin credentials required for this portal.")
+        if expected_portal == "admin":
+            return user
         if expected_portal == "user" and user.role == "admin":
-            raise AuthServiceError(403, "Admin accounts must sign in via the dedicated Admin portal.")
+            raise AuthServiceError(403, "This account cannot sign in here.")
 
         return _create_session_tokens(
             conn, user=user, settings=settings, portal=expected_portal, browser_binding=browser_binding,

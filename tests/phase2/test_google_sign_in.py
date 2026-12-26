@@ -9,6 +9,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 import httpx
 import jwt
+import admin_flow
 import pytest
 
 from app.api import google_auth_routes
@@ -201,4 +202,4 @@ def test_google_sign_in_cannot_enter_a_promoted_admin_account(monkeypatch, googl
     assert callback(client, begin(client, "login")) == "/login?google=failed"
     assert callback(client, begin(client, "signup")) == "/signup?google=failed"
     assert client.get(AUTH + "/me").status_code == 401
-    assert client.post(AUTH + "/admin/login", json={"identifier": email, "password": PASSWORD}).status_code == 200
+    assert admin_flow.login(client, AUTH + "/admin/login", {"identifier": email, "password": PASSWORD}).status_code == 200

@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 import psycopg
+import admin_flow
 import pytest
 from fastapi.testclient import TestClient
 
@@ -327,9 +328,7 @@ def test_chat_sse_clarification_hitl_approval_csv_and_isolation_on_neon(monkeypa
             role="admin", tenant_id=test_tenant,
         )
     admin_client = TestClient(app)
-    assert admin_client.post(
-        "/api/v1/auth/admin/login", json={"identifier": admin_name, "password": password},
-    ).status_code == 200
+    assert admin_flow.login(admin_client, "/api/v1/auth/admin/login", {"identifier": admin_name, "password": password}).status_code == 200
     # Admin accesses Command Telemetry, Model Capabilities, Golden SQL CRUD, Memory, & BI Overview
     res_tel = admin_client.get("/api/v1/admin/telemetry")
     assert res_tel.status_code == 200, res_tel.text

@@ -68,7 +68,9 @@ function VerifyOtpForm({ reference }: { reference: string | null }) {
       if (mode) setDelivery(mode);
       setCooldown(60);
       setStatusMsg(
-        mode === "console"
+        res.status === "requested"
+          ? "If this address needs verification, check for a code. Allow a minute before trying again."
+          : mode === "console"
           ? "Dev mode active: 6-digit OTP printed in your FastAPI backend terminal ([DEV EMAIL OTP])."
           : "A fresh 6-digit code has been sent to your email inbox.",
       );

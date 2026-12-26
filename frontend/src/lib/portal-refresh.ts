@@ -23,6 +23,7 @@ export function refreshBackendSession(cookieHeader: string | null, portal: Porta
   const path = portal === "admin" ? "/api/v1/auth/admin/refresh" : "/api/v1/auth/refresh";
   const request = fetch(`${FASTAPI_INTERNAL_URL}${path}`, {
     method: "POST",
+    redirect: "error",
     headers: { cookie: cookieHeader ?? refresh },
     cache: "no-store",
   }).then(async (response) => ({

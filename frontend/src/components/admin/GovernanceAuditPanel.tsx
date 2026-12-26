@@ -52,7 +52,7 @@ export function GovernanceAuditPanel({ defaultEmail }: GovernanceAuditPanelProps
     try {
       const res = await sendAdminTestOtp(testEmail.trim());
       setOtpResult(res.provider === "console"
-        ? "Test code written to the development server logs."
+        ? "Test code shown in the interactive development terminal."
         : `The provider accepted the test email for ${res.recipient}. Check the inbox and spam folder to verify delivery.`);
     } catch (err) {
       setOtpError(err instanceof ApiClientError ? err.message : "Failed to dispatch test OTP.");

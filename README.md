@@ -68,7 +68,27 @@ nvm use 24
 FASTAPI_INTERNAL_URL=http://127.0.0.1:8000 npx --yes pnpm@12.14.0 --dir frontend dev
 ```
 
-Check the database-backed API with `curl -fsS http://127.0.0.1:8000/healthz`, then open private forwarded port 3000. Use `/login` for the regular workspace and `/admin/login` for administrators. Sign out before switching portal or account in the same browser.
+Check the database-backed API with `curl -fsS http://127.0.0.1:8000/healthz`, then open private forwarded port 3000. Use `/login` for the regular workspace. Sign out before switching portal or account in the same browser.
+
+### Private administrator entry
+
+Generate a unique value per environment with `node -p "require('crypto').randomBytes(32).toString('hex')"`. Store it as `VAULTBI_ADMIN_ENTRY` in the ignored `frontend/.env.local` or the frontend server's secret store. Keep the same value across replicas. Never use a public environment variable. Restart the frontend after setting or rotating it. Missing or malformed values disable private entry.
+
+Open `/admin/login/<value>` to sign in or `/admin/create/<value>` to manage invitations. A redirect removes the value from the address bar and issues an eight-hour signed HttpOnly cookie. Reopen the private link after expiry or logout. Rotation invalidates entry cookies but does not revoke backend sessions. Treat these URLs as private, redact them in proxy and hosting logs, and avoid sharing browser history. Keep FastAPI internal. The entry cookie only controls discoverability. Server session and role checks still govern access.
+
+### Administrator verification and recovery
+
+Apply migration `013_admin_security.sql` using the existing operator migration process before starting the updated API. Confirm the health check passes. Set the frontend entry value and configure the backend's mail provider. Hosted deployments require provider credentials, a sender, secure cookies, HTTPS and distinct signing secrets. Keep the database operator login out of the web service.
+
+After the password is accepted, the browser must present the six-digit email code. Codes last at most five minutes and allow at most five attempts. Starting over cancels the previous code. The code is bound to the original browser. A blocked challenge triggers a security email. Email verification depends on mailbox security. Protect that mailbox independently. This flow does not provide phishing-resistant authentication.
+
+Open the administrator profile for active sessions and up to 20 recent events from the last 30 days. The browser family is an estimate. Confirm your current password to end a selected session or all other sessions. Ending all others also cancels pending codes. Successful challenges create new sessions. Existing sessions from before migration retain their existing lifetime, so review and revoke them when rolling out the change.
+
+If the sole administrator loses access, a trusted database operator must independently verify the person and tenant before running `python -m app.auth.recover_admin` in a private terminal with the intended operator database and tenant configured. Enter the verified account UUID and a new password at the hidden password prompts. Recovery is limited to an existing active, verified administrator. It ends their sessions, cancels pending sign-ins and revokes outstanding invitations issued by or addressed to that account. It preserves the email and role. Recover the mailbox separately if necessary. No public recovery endpoint exists for this procedure.
+
+Signup and OTP resend each allow five requests per normalized email and tenant per ten minutes. Both portals share ten password attempts per normalized identifier per minute. These limits use PostgreSQL across workers connected to the same database with the same OTP secret. Use additional gateway limits for traffic spread across many identities.
+
+Next development logging excludes private entry and authentication paths. At the hosting edge, omit URLs, query strings, request bodies, cookies and authorization headers from access logs for private and authentication routes. Keep request IDs, route templates, status and latency instead. Check proxy logs with a synthetic URL before rollout. A secret URL may otherwise appear in access logs, clipboard history or browser history.
 
 | Workspace | Where to start |
 |---|---|
@@ -78,6 +98,10 @@ Check the database-backed API with `curl -fsS http://127.0.0.1:8000/healthz`, th
 | Administrator | Open Command Overview, then use Users & Access, Governance, or Model Studio. |
 
 ## Verify the admin access migration
+
+For upgrades from 012, rehearse 013 in an isolated database first. Compare users, Google identities, outstanding invitations and session expiry and revocation state before and after applying it. Existing sessions have no browser label until the next sign-in. Reapplying 013 installs the current security-change trigger without resetting accounts. Changing the account email, password, role, tenant, verification or access state invalidates outstanding administrator challenges. Run the updated health check before directing traffic to the new API.
+
+The integration suite requires both `tests/admin_flow.py` and `tests/conftest.py`. They capture verification codes in a synthetic mailbox while exercising the normal sign-in endpoints.
 
 Run the database suite on an isolated synthetic database before updating the pilot. The rollout runner uses a disposable PostgreSQL 18 container, applies migrations, and runs with simulated Groq and email delivery. With Docker and the project dependencies installed, run:
 
@@ -109,6 +133,22 @@ psql -X -W "$vaultbi_conn" -v ON_ERROR_STOP=1 --single-transaction -f db/migrati
 ```
 
 Restart the backend. Set `REFRESH_TOKEN_TTL_DAYS=30` for the pilot if its existing environment sets a shorter value. Older sessions can expire on their original schedule until renewed through user activity or a fresh sign-in.
+
+## Authentication deployment checks
+
+Set `APP_ENV=production` for deployment. Staging and preview use the same hosted settings checks.
+Set `APP_PUBLIC_ORIGIN` to the exact HTTPS frontend origin. Remove the local `CORS_ORIGINS` example
+to use that origin by default, or supply an explicit list of trusted HTTPS origins.
+Use separate random JWT and OTP secrets of at least 32 characters each. Hosted environments
+force secure cookies. Development console OTP delivery requires an interactive terminal.
+Use a configured email provider for unattended inbox tests.
+
+The browser proxy checks write origins. Preserve the browser's Origin, Sec-Fetch-Site and public
+Host headers at the reverse proxy. Keep the backend private. Password login accepts up to ten
+attempts per normalized identifier and tenant in a rolling minute, shared across both portals.
+Successful sign-ins count too. A 429 response includes Retry-After in seconds. Each worker
+keeps up to 8,192 recent identifier digests and resets on restart. Before scaling, configure
+a shared rate limit for login, signup and verification across workers at the deployment edge.
 
 ## Send verification email through Brevo
 
@@ -158,7 +198,7 @@ The administrator portal uses its dedicated sign-in. The Gmail sender credential
 
 ## Invite an administrator
 
-Open **Admin → Users & Access → Admin Invitations**. Select a verified account or enter a new recipient email. Add an audit reason and confirm your own current password. VaultBI issues the invitation. Recipients use its link to confirm the existing account password or to choose credentials for a new account, then sign in at `/admin/login`.
+Open **Admin → Users & Access → Admin Invitations**. Select a verified account or enter a new recipient email. Add an audit reason and confirm your own current password. The recipient opens a single-use `/join` link, confirms the existing account password or chooses credentials for a new account, then signs in. Reissue invitations sent before the switch to `/join`. Share the private login address separately with authorized operators for later visits.
 
 Set `APP_PUBLIC_ORIGIN` to the frontend's external HTTPS origin, without a trailing path. In console development mode, the operator sees a private test link in the authenticated form response. Real delivery uses the configured Gmail API or Brevo sender. Keep passwords, complete database URLs, and invitation links private.
 

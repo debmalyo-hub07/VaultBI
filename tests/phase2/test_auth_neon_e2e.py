@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 
 import psycopg
+import admin_flow
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -21,7 +22,11 @@ from app.db.migrate import apply_migrations
 class _RecordingOtpSender:
     def __init__(self) -> None:
         self.sent: list[tuple[str, str]] = []
-        self.invitations: list[tuple[str, str]] = []
+        self.invitations = []
+        self.alerts = []
+
+    def send_security_alert(self, *, to_email):
+        self.alerts.append(to_email)
 
     def send_admin_invitation(self, *, to_email: str, link: str) -> None:
         self.invitations.append((to_email, link))
@@ -136,6 +141,9 @@ def test_signup_otp_lockout_login_rbac_and_admin_promotion_on_neon() -> None:
 
     res_resend = client.post("/api/v1/auth/resend-otp", json={"email": user_email})
     assert res_resend.status_code == 200
+    assert res_resend.json() == {"status": "requested"}
+    unknown = client.post("/api/v1/auth/resend-otp", json={"email": f"unknown_{suffix}@example.com"})
+    assert unknown.status_code == 200 and unknown.json() == res_resend.json()
     second_otp = recorder.sent[-1][1]
 
     # 4. Verify fresh OTP -> login succeeds with persistent HttpOnly cookies
@@ -236,12 +244,50 @@ def test_signup_otp_lockout_login_rbac_and_admin_promotion_on_neon() -> None:
     )
 
     assert (
-        admin_client.post(
-            "/api/v1/auth/admin/login",
-            json={"identifier": admin_name, "password": password},
-        ).status_code
+        admin_flow.login(admin_client, "/api/v1/auth/admin/login", {"identifier": admin_name, "password": password}).status_code
         == 200
     )
+    security = "/api/v1/auth/admin/security"
+    assert admin_client.get(security).json()["sessions"][0]["current"]
+    probe = TestClient(app)
+    admin_flow.prepare(probe)
+    credentials = {"identifier": admin_name, "password": password}
+    def begin():
+        return admin_flow.proof(probe.post(admin_flow.login_url, json=credentials))
+    def verify(proof):
+        return probe.post(admin_flow.verify_url, json=proof).status_code
+    first = begin()
+    assert probe.get("/api/v1/auth/admin/me").status_code == 401
+    second = begin()
+    assert verify(first) == 401
+    assert TestClient(app).post(admin_flow.verify_url, json=second).status_code == 401
+    wrong = "000000" if second["code"] != "000000" else "111111"
+    for _ in range(test_settings.otp_max_attempts):
+        assert verify({**second, "code": wrong}) == 401
+    assert verify(second) == 401
+    assert recorder.alerts == [admin_email]
+    expired = begin()
+    with connect_direct() as owner:
+        owner.execute("UPDATE auth_core.admin_signins SET expires_at=now() WHERE challenge_id=%s",
+                      (expired["challenge_id"],))
+    assert verify(expired) == 401
+    fresh = begin()
+    assert verify(fresh) == 200
+    replay = TestClient(app)
+    replay.cookies.set("vaultbi_browser", probe.cookies.get("vaultbi_browser"))
+    assert replay.post(admin_flow.verify_url, json=fresh).status_code == 401
+    overview = admin_client.get(security).json()
+    other = next(s for s in overview["sessions"] if not s["current"])
+    assert any(e["event"] == "Sign-in code rejected" for e in overview["events"])
+    assert admin_client.post(security + "/revoke", json={"password": "wrong"}).status_code == 403
+    assert admin_client.post(security + "/revoke", json={"password": password, "session_id": other["id"]}).json() == {"revoked": 1}
+    assert probe.get("/api/v1/auth/admin/me").status_code == 401
+    assert probe.post("/api/v1/auth/admin/refresh").status_code == 401
+    pending = TestClient(app)
+    admin_flow.prepare(pending)
+    unfinished = admin_flow.proof(pending.post(admin_flow.login_url, json=credentials))
+    assert admin_client.post(security + "/revoke", json={"password": password}).json() == {"revoked": 0}
+    assert pending.post(admin_flow.verify_url, json=unfinished).status_code == 401
     admin_me = admin_client.get("/api/v1/auth/admin/me").json()
     assert client.post(
         "/api/v1/auth/login", json={"identifier": user_name, "password": password},
@@ -287,9 +333,7 @@ def test_signup_otp_lockout_login_rbac_and_admin_promotion_on_neon() -> None:
     assert fresh_challenge.status_code == 201
     proof = {"challenge_id": fresh_challenge.json()["challenge_id"], "code": recorder.sent[-1][1], "confirmation": "APPROVE"}
     second_admin_session = TestClient(app)
-    assert second_admin_session.post(
-        "/api/v1/auth/admin/login", json={"identifier": admin_email, "password": password},
-    ).status_code == 200
+    assert admin_flow.login(second_admin_session, "/api/v1/auth/admin/login", {"identifier": admin_email, "password": password}).status_code == 200
     assert second_admin_session.patch(role_path, json=proof).status_code == 410
     assert admin_client.patch(role_path, json={"challenge_id": proof["challenge_id"], "code": proof["code"]}).status_code == 422
     assert admin_client.patch(role_path, json={**proof, "confirmation": "approve"}).status_code == 422
@@ -354,6 +398,7 @@ def test_signup_otp_lockout_login_rbac_and_admin_promotion_on_neon() -> None:
     sent = admin_client.post(invitations, json=issue)
     assert sent.status_code == 201, sent.text
     assert recorder.invitations[-1][0] == user_email
+    assert recorder.invitations[-1][1].startswith(test_settings.app_public_origin + "/join#")
     first_invite = recorder.invitations[-1][1].partition("#")[2]
     assert recipient.post(details, json={"token": first_invite}).json() == {"existing_account": True}
     assert recipient.post(accept, json={"token": first_invite, "password": "wrong"}).status_code == 403
@@ -366,7 +411,7 @@ def test_signup_otp_lockout_login_rbac_and_admin_promotion_on_neon() -> None:
     assert second_invite != first_invite
     assert recipient.post(accept, json={"token": second_invite, "password": password}).status_code == 200
     assert recipient.post(accept, json={"token": second_invite, "password": password}).status_code == 400
-    assert recipient.post("/api/v1/auth/admin/login", json={"identifier": user_name, "password": password}).status_code == 200
+    assert admin_flow.login(recipient, "/api/v1/auth/admin/login", {"identifier": user_name, "password": password}).status_code == 200
 
     new_email = f"invited_{suffix}@example.com"
     new_account = admin_client.post(invitations, json={
@@ -379,7 +424,7 @@ def test_signup_otp_lockout_login_rbac_and_admin_promotion_on_neon() -> None:
     assert new_recipient.post(accept, json={
         "token": new_invite, "username": f"invited_{suffix}", "password": password,
     }).status_code == 200
-    assert new_recipient.post("/api/v1/auth/admin/login", json={"identifier": new_email, "password": password}).status_code == 200
+    assert admin_flow.login(new_recipient, "/api/v1/auth/admin/login", {"identifier": new_email, "password": password}).status_code == 200
     assert new_recipient.get("/api/v1/auth/admin/profile").json()["display_name"] == "Invited Admin"
     assert admin_client.post(
         f"/api/v1/admin/users/{target_user_id}/remove-admin-access", json={"password": password},
@@ -412,3 +457,168 @@ def test_signup_otp_lockout_login_rbac_and_admin_promotion_on_neon() -> None:
                 with conn.transaction():
                     conn.execute(f"SET LOCAL ROLE {db_role}")
                     conn.execute("SELECT 1 FROM auth_core.users LIMIT 1")
+
+
+    # Operator recovery is tenant-bound and does not create or promote accounts.
+    from app.auth.recover_admin import recover
+    operator_id = uuid.UUID(admin_me["user_id"])
+    pending = TestClient(app)
+    admin_flow.prepare(pending)
+    current = admin_flow.proof(pending.post(admin_flow.login_url, json=credentials))
+    replacement = uuid.uuid4().hex
+    with connect_direct() as owner:
+        with pytest.raises(ValueError):
+            recover(owner, uuid.uuid4(), operator_id, replacement)
+        with pytest.raises(ValueError):
+            recover(owner, test_tenant, uuid.UUID(target_user_id), replacement)
+        recover(owner, test_tenant, operator_id, replacement)
+    assert admin_client.get(security).status_code == 401
+    assert pending.post(admin_flow.verify_url, json=current).status_code == 401
+    assert pending.post(admin_flow.login_url, json=credentials).status_code == 401
+    assert admin_flow.login(pending, admin_flow.login_url, {"identifier": admin_email, "password": replacement}).status_code == 200
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_shared_budget_across_concurrent_runtime_connections():
+    from concurrent.futures import ThreadPoolExecutor
+    from app.auth.admin_security import reserve_shared
+    from app.db.connection import connect_runtime
+
+    key = uuid.uuid4().hex
+    def reserve(_):
+        with connect_runtime() as conn:
+            return reserve_shared(conn, key, 5, 600)
+    with ThreadPoolExecutor(max_workers=6) as workers:
+        results = list(workers.map(reserve, range(12)))
+    assert results.count(0) == 5
+    assert all(0 <= result <= 600 for result in results)
+    with connect_direct() as owner:
+        owner.execute("UPDATE auth_core.request_budgets SET expires_at=now() WHERE key_hash=%s", (key,))
+    assert reserve(0) == 0
+
+
+@pytest.fixture
+def admin_pair():
+    from dataclasses import replace
+    from app.config import get_settings
+    from app.main import create_app
+
+    tenant = uuid.uuid4()
+    settings = replace(get_settings(), default_tenant_id=tenant, cookie_secure=False, otp_max_attempts=3)
+    app = create_app()
+    sender = _RecordingOtpSender()
+    app.dependency_overrides[get_settings_dep] = lambda: settings
+    app.dependency_overrides[get_otp_sender_dep] = lambda: sender
+    accounts = []
+    with connect_direct() as db:
+        for _ in range(2):
+            name = "operator_" + uuid.uuid4().hex[:12]
+            password = uuid.uuid4().hex
+            uid = upsert_verified_user(db, username=name, email=name + "@example.test", password=password,
+                                       role="admin", tenant_id=tenant)
+            accounts.append((uid, {"identifier": name, "password": password}))
+    return app, sender, accounts
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+@pytest.mark.parametrize("field", ["admin_allowed", "is_active", "is_verified"])
+def test_restoring_admin_account_never_reactivates_pending_codes(admin_pair, field):
+    from psycopg import sql
+    app, _, accounts = admin_pair
+    uid, credentials = accounts[0]
+    client = TestClient(app)
+    admin_flow.prepare(client)
+    proof = admin_flow.proof(client.post(admin_flow.login_url, json=credentials))
+    with connect_direct() as db:
+        for flag in (False, True):
+            db.execute(sql.SQL("UPDATE auth_core.users SET {}=%s WHERE user_id=%s").format(sql.Identifier(field)),
+                       (flag, uid))
+    assert client.post(admin_flow.verify_url, json=proof).status_code == 401
+    assert admin_flow.login(client, admin_flow.login_url, credentials).status_code == 200
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_simultaneous_redemption_creates_exactly_one_session(admin_pair):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    app, _, accounts = admin_pair
+    uid, credentials = accounts[0]
+    client = TestClient(app)
+    admin_flow.prepare(client)
+    proof = admin_flow.proof(client.post(admin_flow.login_url, json=credentials))
+    binding = client.cookies.get("vaultbi_browser")
+    other = TestClient(app)
+    admin_flow.prepare(other)
+    assert other.post(admin_flow.verify_url, json=proof).status_code == 401
+    barrier = Barrier(6)
+    def redeem(_):
+        attempt = TestClient(app)
+        attempt.cookies.set("vaultbi_browser", binding)
+        barrier.wait(timeout=15)
+        return attempt.post(admin_flow.verify_url, json=proof).status_code
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(redeem, range(6)))
+    assert sorted(results) == [200] + [401] * 5
+    with connect_direct() as db:
+        assert db.execute("SELECT count(*) FROM auth_core.refresh_sessions WHERE user_id=%s", (uid,)).fetchone()[0] == 1
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_revocation_is_account_scoped_and_preserves_current_session(admin_pair):
+    app, _, accounts = admin_pair
+    first, other = TestClient(app), TestClient(app)
+    for client, (_, credentials) in zip((first, other), accounts):
+        assert admin_flow.login(client, admin_flow.login_url, credentials).status_code == 200
+    path = "/api/v1/auth/admin/security"
+    own = first.get(path).json()["sessions"][0]["id"]
+    foreign = other.get(path).json()["sessions"][0]["id"]
+    assert own != foreign
+    for sid in (own, foreign, str(uuid.uuid4()), None):
+        response = first.post(path + "/revoke", json={"session_id": sid, "password": accounts[0][1]["password"]})
+        assert response.json() == {"revoked": 0}
+    assert first.get(path).status_code == other.get(path).status_code == 200
+    assert foreign not in first.get(path).text
+    assert own not in other.get(path).text
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_notification_failure_does_not_undo_challenge_lock(admin_pair, monkeypatch):
+    from app.auth.email_otp import EmailDeliveryError
+    app, sender, accounts = admin_pair
+    _, credentials = accounts[0]
+    client = TestClient(app)
+    admin_flow.prepare(client)
+    proof = admin_flow.proof(client.post(admin_flow.login_url, json=credentials))
+    def unavailable(**kwargs):
+        raise EmailDeliveryError("synthetic private failure")
+    monkeypatch.setattr(sender, "send_security_alert", unavailable)
+    wrong = "111111" if proof["code"] != "111111" else "222222"
+    for _ in range(3):
+        result = client.post(admin_flow.verify_url, json={**proof, "code": wrong})
+        assert result.status_code == 401 and "synthetic private failure" not in result.text
+    assert client.post(admin_flow.verify_url, json=proof).status_code == 401
+    assert admin_flow.login(client, admin_flow.login_url, credentials).status_code == 200
+    history = client.get("/api/v1/auth/admin/security").json()["events"]
+    assert sum(item["event"] == "Security alert delivery failed" for item in history) == 1
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_security_migration_runtime_permissions_and_health():
+    from app.db.connection import connect_runtime
+    from app.main import create_app
+    assert TestClient(create_app()).get("/healthz").status_code == 200
+    with connect_runtime() as db:
+        for table in ("admin_signins", "admin_security_events", "request_budgets"):
+            for role in ("bi_readonly_role", "bi_exec_role"):
+                assert not db.execute("SELECT has_table_privilege(%s,%s,'SELECT')",
+                                      (role, "auth_core." + table)).fetchone()[0]
+        assert not db.execute("SELECT has_column_privilege(current_user,'auth_core.users','password_hash','UPDATE')").fetchone()[0]
+        assert not db.execute("SELECT has_table_privilege(current_user,'auth_core.admin_security_events','UPDATE')").fetchone()[0]

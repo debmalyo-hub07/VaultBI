@@ -186,7 +186,7 @@ def issue_admin_invitation(
         )
         _record_event(conn, actor.tenant_id, actor.user_id, "issued", invitation_id)
 
-    link = f"{settings.app_public_origin}/admin/accept-invitation#{token}"
+    link = f"{settings.app_public_origin}/join#{token}"
     try:
         sender.send_admin_invitation(to_email=email, link=link)
     except (EmailDeliveryError, httpx.HTTPError) as exc:

@@ -42,3 +42,14 @@ def isolate_database_connections(request: pytest.FixtureRequest, monkeypatch: py
     if runtime_url and _test_database_name(runtime_url) != _test_database_name(direct_url):
         pytest.fail("The runtime URL must name the same isolated test database.", pytrace=False)
     monkeypatch.setenv("DATABASE_URL_RUNTIME", runtime_url)
+
+
+@pytest.fixture(autouse=True)
+def synthetic_admin_mailbox(request, monkeypatch):
+    if request.node.get_closest_marker("db") is None:
+        return
+    import admin_flow
+    from app.auth import admin_security
+
+    admin_flow.mailbox.clear()
+    monkeypatch.setattr(admin_security, "deliver", lambda sender, user, code, minutes: admin_flow.mailbox.append(code))

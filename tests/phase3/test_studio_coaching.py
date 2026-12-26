@@ -5,6 +5,7 @@ import uuid
 from dataclasses import replace
 from pathlib import Path
 
+import admin_flow
 import pytest
 
 from app.agent.coaching import EXECUTIVE_WEEK, SETTLED_WEEK, fixture_result
@@ -94,7 +95,7 @@ def test_admin_publication_and_context_metadata():
         for role in VALID_ROLES:
             client = TestClient(app)
             login_path = "/api/v1/auth/admin/login" if role == "admin" else "/api/v1/auth/login"
-            response = client.post(login_path, json={"identifier": users[tenant, role][0], "password": password})
+            response = admin_flow.login(client, login_path, {"identifier": users[tenant, role][0], "password": password})
             assert response.status_code == 200, response.text
             clients[tenant, role] = client
 

@@ -20,6 +20,7 @@ describe.each([
     resolve.mockResolvedValueOnce({ status: "authenticated", user, capabilities: { canExportCsv: true },
       rotatedCookies: ["synthetic=updated; HttpOnly", "previous=; Max-Age=0"] });
     const result = await get();
+    expect(result.headers.get("cache-control")).toBe("private, no-store");
     expect(resolve).toHaveBeenLastCalledWith(portal, true);
     expect(result.headers.get("set-cookie")).toContain("synthetic=updated");
     expect(result.headers.get("set-cookie")).toContain("previous=");
@@ -37,6 +38,9 @@ describe.each([
     expect(unavailable.status).toBe(502);
     expect(await unavailable.json()).toMatchObject({ authenticated: false, backend_unavailable: true });
     const expired = await get();
+    for (const response of [expired, unavailable]) {
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+    }
     expect(expired.status).toBe(portal === "admin" ? 200 : 401);
     expect(await expired.json()).toEqual(portal === "admin" ? { authenticated: false, admin_exists: true } : { authenticated: false });
     expect(expired.headers.has("set-cookie")).toBe(false);

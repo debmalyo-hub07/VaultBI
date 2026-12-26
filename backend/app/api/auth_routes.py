@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import threading
+import time
 import uuid
+from collections import OrderedDict, deque
 from contextlib import ExitStack
 from dataclasses import replace
 from typing import Any, AsyncIterator, Callable
 
+import httpx
 import jwt
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -15,7 +20,9 @@ from fastapi.concurrency import contextmanager_in_threadpool
 from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, EmailStr, Field
 
+from app.auth import admin_security
 from app.auth.account_access import (
+    confirm_admin_password,
     accept_admin_invitation, account_profile, admin_invitation_details, issue_admin_invitation,
     list_admin_invitations, remove_admin_access, revoke_admin_invitation,
 )
@@ -376,6 +383,58 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+class LoginBudget:
+    """Rolling per-worker limit for authentication requests, including unknown accounts."""
+
+    def __init__(self, limit: int = 10, seconds: int = 60) -> None:
+        self.limit = limit
+        self.seconds = seconds
+        self._lock = threading.Lock()
+        self._attempts: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def reserve(self, key: str) -> int:
+        with self._lock:
+            now = time.monotonic()
+            # Each queue is ordered by its last accepted attempt.
+            while self._attempts and next(iter(self._attempts.values()))[-1] <= now - self.seconds:
+                self._attempts.popitem(last=False)
+            attempts = self._attempts.setdefault(key, deque())
+            while attempts and attempts[0] <= now - self.seconds:
+                attempts.popleft()
+            if len(attempts) >= self.limit:
+                return max(1, math.ceil(attempts[0] + self.seconds - now))
+            attempts.append(now)
+            self._attempts.move_to_end(key)
+            if len(self._attempts) > 8192:
+                self._attempts.popitem(last=False)
+            return 0
+
+
+_login_budget = LoginBudget()
+_signup_budget = LoginBudget(limit=5, seconds=600)
+_resend_budget = LoginBudget(limit=5, seconds=600)
+
+
+def _limit_email(budget: LoginBudget, settings: Settings, email: str, conn=None) -> None:
+    key = hmac_sha256_hex(settings.otp_hmac_secret, f"mail:{settings.default_tenant_id}:{email.strip().lower()}")
+    prefix = "signup:" if budget is _signup_budget else "resend:"
+    retry = budget.reserve(key) if conn is None else admin_security.reserve_shared(
+        conn, prefix + key, budget.limit, budget.seconds)
+    if retry:
+        raise HTTPException(429, "Please wait before trying again.", headers={"Retry-After": str(retry)})
+
+
+def limit_password_login(body: LoginRequest, settings: Settings = Depends(get_settings_dep),
+                         conn: psycopg.Connection = Depends(get_db_conn)) -> None:
+    # Both portals use the same identifier budget. Never store the login address.
+    key = hmac_sha256_hex(
+        settings.otp_hmac_secret, f"login:{settings.default_tenant_id}:{body.identifier.strip().casefold()}",
+    )
+    retry = admin_security.reserve_shared(conn, key, _login_budget.limit, _login_budget.seconds)
+    if retry:
+        raise HTTPException(429, "Too many sign-in attempts. Try again shortly.", headers={"Retry-After": str(retry)})
+
+
 class RoleApprovalRequest(BaseModel):
     role: AppRole
     expected_role: AppRole
@@ -441,6 +500,7 @@ def signup_endpoint(
 ) -> dict[str, Any]:
     _assert_no_active_portal_session(request, conn, settings)
     try:
+        _limit_email(_signup_budget, settings, str(body.email), conn)
         return signup_user(
             conn,
             username=body.username,
@@ -451,8 +511,8 @@ def signup_endpoint(
         )
     except AuthServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-    except EmailDeliveryError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    except (EmailDeliveryError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=502, detail="Verification email unavailable. Try resending later.") from exc
 
 
 @router.post("/auth/verify-otp")
@@ -481,19 +541,25 @@ def resend_otp_endpoint(
     otp_sender: EmailOtpSender = Depends(get_otp_sender_dep),
 ) -> dict[str, str]:
     try:
-        return resend_email_otp(
+        email = _verification_email(conn, body, settings)
+        _limit_email(_resend_budget, settings, email, conn)
+        result = resend_email_otp(
             conn,
-            email=_verification_email(conn, body, settings),
+            email=email,
             settings=settings,
             otp_sender=otp_sender,
         )
+        return result if body.verification_ref else {"status": "requested"}
     except AuthServiceError as exc:
+        # An email alone is not evidence of account ownership.
+        if body.email and not body.verification_ref and exc.status_code in (400, 404, 429):
+            return {"status": "requested"}
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-    except EmailDeliveryError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    except (EmailDeliveryError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=502, detail="Verification email unavailable. Try resending later.") from exc
 
 
-@router.post("/auth/login")
+@router.post("/auth/login", dependencies=[Depends(limit_password_login)])
 def login_endpoint(
     body: LoginRequest,
     request: Request,
@@ -581,27 +647,46 @@ def admin_setup_endpoint() -> None:
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin setup requires an operator.")
 
 
-@router.post("/auth/admin/login")
+@router.post("/auth/admin/login", dependencies=[Depends(limit_password_login)])
 def admin_login_endpoint(
     body: LoginRequest,
     request: Request,
-    response: Response,
+    sender: EmailOtpSender = Depends(get_otp_sender_dep),
     conn: psycopg.Connection = Depends(get_db_conn),
     settings: Settings = Depends(get_settings_dep),
 ) -> dict[str, Any]:
     _assert_no_active_portal_session(request, conn, settings)
     try:
-        tokens = authenticate_user(
-            conn,
-            identifier=body.identifier,
-            password=body.password,
-            settings=settings,
-            expected_portal="admin",
-            browser_binding=_browser_binding(request, settings),
-        )
+        # Keep the account lock until the challenge exists, including during a concurrent reset.
+        with conn.transaction():
+            binding = _browser_binding(request, settings)
+            user = authenticate_user(
+                conn, identifier=body.identifier, password=body.password, settings=settings,
+                expected_portal="admin", browser_binding=binding,
+            )
+            return admin_security.start(conn, settings, user, binding,
+                                        admin_security.device_label(request.headers.get("user-agent", "")), sender)
+    except (EmailDeliveryError, httpx.HTTPError) as exc:
+        raise HTTPException(502, "Sign-in verification is unavailable. Please try again later.") from exc
     except AuthServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
+
+class AdminSignInProof(BaseModel):
+    challenge_id: uuid.UUID
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+@router.post("/auth/admin/verify-login")
+def verify_admin_login(body: AdminSignInProof, request: Request, response: Response,
+                       sender: EmailOtpSender = Depends(get_otp_sender_dep),
+                       conn: psycopg.Connection = Depends(get_db_conn), settings: Settings = Depends(get_settings_dep)):
+    _assert_no_active_portal_session(request, conn, settings)
+    try:
+        tokens = admin_security.finish(conn, settings, body.challenge_id, body.code, _browser_binding(request, settings),
+                                       admin_security.device_label(request.headers.get("user-agent", "")), sender)
+    except AuthServiceError as exc:
+        raise HTTPException(exc.status_code, exc.detail) from exc
     _set_auth_cookies(response, tokens, settings, portal="admin")
     return {"status": "authenticated", "user": _user_dict(tokens.user)}
 
@@ -845,3 +930,43 @@ def admin_update_role(
         target_id=user_id, challenge_id=body.challenge_id, code=body.code, confirmation=body.confirmation,
     )
     return {"status": "updated", "user": _user_dict(updated)}
+
+
+@router.get("/auth/admin/security")
+def admin_security_summary(request: Request, actor: AuthenticatedUser = Depends(get_current_admin),
+                           conn: psycopg.Connection = Depends(get_db_conn)):
+    current = _role_approval_session(request)
+    sessions = conn.execute(
+        """SELECT session_id,coalesce(device,'Other browser'),created_at,expires_at
+           FROM auth_core.refresh_sessions WHERE user_id=%s AND portal='admin'
+           AND revoked_at IS NULL AND expires_at>now() ORDER BY created_at DESC""", (actor.user_id,),
+    ).fetchall()
+    events = conn.execute(
+        """SELECT event,device,occurred_at FROM auth_core.admin_security_events
+           WHERE user_id=%s AND occurred_at>now()-interval '30 days' ORDER BY occurred_at DESC LIMIT 20""",
+        (actor.user_id,),
+    ).fetchall()
+    return {"sessions": [dict(id=sid, device=device, created=created, expires=expires, current=sid == current)
+                         for sid, device, created, expires in sessions],
+            "events": [dict(event=event, device=device, at=at) for event, device, at in events]}
+
+
+class RevokeSessions(ConfirmPasswordRequest):
+    session_id: uuid.UUID | None = None
+
+
+@router.post("/auth/admin/security/revoke")
+def revoke_sessions(body: RevokeSessions, request: Request, actor: AuthenticatedUser = Depends(get_current_admin),
+                    conn: psycopg.Connection = Depends(get_db_conn)):
+    current = _role_approval_session(request)
+    confirm_admin_password(conn, actor, body.password)
+    result = conn.execute(
+        """UPDATE auth_core.refresh_sessions SET revoked_at=now() WHERE user_id=%s AND portal='admin'
+           AND session_id<>%s AND revoked_at IS NULL AND expires_at>now()
+           AND (%s::uuid IS NULL OR session_id=%s)""", (actor.user_id, current, body.session_id, body.session_id),
+    )
+    if body.session_id is None:
+        conn.execute("DELETE FROM auth_core.admin_signins WHERE user_id=%s", (actor.user_id,))
+    admin_security.event(conn, actor.user_id, "Session revocation requested",
+                         admin_security.device_label(request.headers.get("user-agent", "")))
+    return {"revoked": result.rowcount}

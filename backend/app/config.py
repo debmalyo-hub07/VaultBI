@@ -16,7 +16,19 @@ _DEV_OTP_PLACEHOLDER = "dev-only-change-this-otp-secret-32chars-min"
 CONSOLE_OTP_ENVIRONMENTS = frozenset({"development", "test"})
 
 
-@dataclass(frozen=True)
+def _validate_origin(value: str, *, hosted: bool) -> None:
+    origin = urlsplit(value)
+    if (
+        origin.scheme not in {"http", "https"} or not origin.hostname
+        or origin.username is not None or origin.path or "?" in value or "#" in value
+        or "\\" in value or "*" in value or any(c.isspace() for c in value)
+        or origin.port == 0 or value.endswith(":")
+        or (origin.scheme == "http" and (hosted or origin.hostname not in {"localhost", "127.0.0.1"}))
+    ):
+        raise ValueError("Expected an HTTPS origin or localhost for development.")
+
+
+@dataclass(frozen=True, repr=False)
 class Settings:
     """Runtime settings for Auth, OTP delivery, and Neon database connections."""
 
@@ -71,13 +83,9 @@ class Settings:
             raise ValueError("ACCESS_TOKEN_TTL_MINUTES must be between 1 and 15.")
         if not 1 <= self.refresh_token_ttl_days <= 30:
             raise ValueError("REFRESH_TOKEN_TTL_DAYS must be between 1 and 30.")
-        origin = urlsplit(self.app_public_origin)
-        if (
-            origin.scheme not in {"http", "https"} or not origin.hostname
-            or origin.username or origin.password or origin.path or origin.query or origin.fragment
-            or (origin.scheme == "http" and origin.hostname not in {"localhost", "127.0.0.1"})
-        ):
-            raise ValueError("APP_PUBLIC_ORIGIN must be an HTTPS origin or localhost for development.")
+        if min(self.otp_ttl_minutes, self.otp_max_attempts) < 1 or self.otp_resend_cooldown_seconds < 0:
+            raise ValueError("OTP lifetime and attempts must be positive and cooldown must be nonnegative.")
+        _validate_origin(self.app_public_origin, hosted=self.app_env not in CONSOLE_OTP_ENVIRONMENTS)
 
 
 def get_settings() -> Settings:
@@ -87,17 +95,33 @@ def get_settings() -> Settings:
     otp_secret = os.getenv("OTP_HMAC_SECRET", _DEV_OTP_PLACEHOLDER).strip()
     provider = os.getenv("EMAIL_OTP_PROVIDER", "console").strip().lower() or "console"
 
-    if app_env == "production":
-        if jwt_secret == _DEV_JWT_PLACEHOLDER or len(jwt_secret) < 32:
-            raise RuntimeError("Production requires a strong 32+ char JWT_SECRET_KEY.")
-        if otp_secret == _DEV_OTP_PLACEHOLDER or len(otp_secret) < 32:
-            raise RuntimeError("Production requires a strong 32+ char OTP_HMAC_SECRET.")
-    if provider == "console" and app_env not in CONSOLE_OTP_ENVIRONMENTS:
+    hosted = app_env not in CONSOLE_OTP_ENVIRONMENTS
+    public_origin = os.getenv("APP_PUBLIC_ORIGIN", "http://localhost:3000").strip().rstrip("/")
+    default_origins = public_origin if hosted else "http://localhost:3000,http://127.0.0.1:3000"
+    cors_origins = tuple(item.strip() for item in os.getenv("CORS_ORIGINS", default_origins).split(",") if item.strip())
+    if provider == "console" and hosted:
         raise RuntimeError("EMAIL_OTP_PROVIDER=console is allowed only in development and test.")
+    if hosted:
+        placeholders = {_DEV_JWT_PLACEHOLDER, _DEV_OTP_PLACEHOLDER}
+        if jwt_secret in placeholders or len(jwt_secret) < 32:
+            raise RuntimeError("Hosted environments require a strong 32+ char JWT_SECRET_KEY.")
+        if otp_secret in placeholders or len(otp_secret) < 32 or otp_secret == jwt_secret:
+            raise RuntimeError("Hosted environments require a separate 32+ char OTP_HMAC_SECRET.")
+        if urlsplit(public_origin).scheme != "https":
+            raise RuntimeError("Hosted environments require an HTTPS APP_PUBLIC_ORIGIN.")
+        required = {
+            "brevo": ("BREVO_API_KEY", "BREVO_SENDER_EMAIL"),
+            "gmail_api": ("GMAIL_SENDER_EMAIL", "GMAIL_OAUTH_CLIENT_ID", "GMAIL_OAUTH_CLIENT_SECRET", "GMAIL_OAUTH_REFRESH_TOKEN"),
+        }
+        if provider not in required or any(not os.getenv(name, "").strip() for name in required[provider]):
+            raise RuntimeError("Hosted sign-in requires a configured email provider and sender.")
+    for origin in cors_origins:
+        _validate_origin(origin, hosted=hosted)
 
     cookie_secure_raw = os.getenv("COOKIE_SECURE", "").strip().lower()
     cookie_secure = (
-        app_env == "production" or os.getenv("CODESPACES") == "true" or cookie_secure_raw in ("1", "true", "yes")
+        hosted or urlsplit(public_origin).scheme == "https" or os.getenv("CODESPACES") == "true"
+        or cookie_secure_raw in ("1", "true", "yes")
     )
 
     tenant_raw = os.getenv("DEFAULT_TENANT_ID", "11111111-1111-4111-8111-111111111111").strip()
@@ -137,12 +161,8 @@ def get_settings() -> Settings:
         statement_timeout_ms=int(os.getenv("STATEMENT_TIMEOUT_MS", "8000")),
         max_explain_cost=float(os.getenv("MAX_EXPLAIN_COST", "50000")),
         max_plan_rows=int(os.getenv("MAX_PLAN_ROWS", "25000")),
-        cors_origins=tuple(
-            origin.strip()
-            for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
-            if origin.strip()
-        ),
-        app_public_origin=os.getenv("APP_PUBLIC_ORIGIN", "http://localhost:3000").strip().rstrip("/"),
+        cors_origins=cors_origins,
+        app_public_origin=public_origin,
         google_sign_in_client_id=os.getenv("GOOGLE_SIGN_IN_CLIENT_ID", "").strip(),
         google_sign_in_client_secret=os.getenv("GOOGLE_SIGN_IN_CLIENT_SECRET", "").strip(),
     )

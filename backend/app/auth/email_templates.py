@@ -70,8 +70,13 @@ def _message(
     return EmailContent(subject, text, html)
 
 
-def otp_message(*, username: str, otp_code: str, expires_minutes: int, role_change: bool = False) -> EmailContent:
-    if role_change:
+def otp_message(*, username: str, otp_code: str, expires_minutes: int, role_change: bool = False, admin_login: bool = False) -> EmailContent:
+    if admin_login:
+        title = "Confirm your VaultBI sign-in"
+        instruction = "your password was accepted. Enter this code only in the browser where you started signing in."
+        guidance = ("If this wasn't you, someone may know your password. Do not share this code. "
+                    "Review your sessions and contact your trusted operator to reset access immediately.")
+    elif role_change:
         title = "Confirm a role change"
         instruction = "review the account and new role in VaultBI before entering this code to approve the change."
         guidance = "Keep this code private. If you did not request this change, leave it unapproved."
@@ -82,7 +87,7 @@ def otp_message(*, username: str, otp_code: str, expires_minutes: int, role_chan
 
     unit = "minute" if expires_minutes == 1 else "minutes"
     return _message(
-        subject="Confirm a VaultBI role change" if role_change else "Verify your VaultBI email address",
+        subject=title if admin_login else "Confirm a VaultBI role change" if role_change else "Verify your VaultBI email address",
         title=title,
         introduction=f"Hello {username}, {instruction}",
         action_text=otp_code,
@@ -107,4 +112,16 @@ def invitation_message(link: str) -> EmailContent:
             </td></tr></table>""",
         expiry="This invitation expires in 24 hours.",
         guidance="Keep this link private. If you were not expecting an invitation, ignore this email.",
+    )
+
+
+def blocked_signin_message() -> EmailContent:
+    return _message(
+        subject="VaultBI security alert · Sign-in blocked",
+        title="We blocked a sign-in",
+        introduction="Your password was accepted, but too many incorrect verification codes were entered.",
+        action_text="This sign-in code can no longer be used.",
+        action_html="<strong>This sign-in code can no longer be used.</strong>",
+        expiry="If this was you, restart sign-in from your saved address.",
+        guidance="If this was unexpected, end other sessions and contact your trusted operator for a password reset. Never share codes.",
     )
