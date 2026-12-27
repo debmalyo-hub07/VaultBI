@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+*.vbi
 
 # Python
 __pycache__/
