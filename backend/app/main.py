@@ -7,7 +7,8 @@ import os
 from contextlib import AsyncExitStack, asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+import psycopg
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -19,8 +20,8 @@ from app.api.auth_routes import router as auth_router
 from app.api.chat_routes import router as chat_router
 from app.api.google_auth_routes import router as google_auth_router
 from app.auth.service import AuthServiceError
-from app.config import get_settings
-from app.db.connection import ActorPermissionChanged, connect_runtime, runtime_pool
+from app.config import CONSOLE_OTP_ENVIRONMENTS, get_settings
+from app.db.connection import ActorPermissionChanged, connect_runtime, runtime_pool, validate_runtime_url
 
 
 @asynccontextmanager
@@ -28,10 +29,13 @@ async def _lifespan(app: FastAPI):
     # Each worker owns its clients. Lifespan state is scoped to its event loop.
     async with AsyncExitStack() as stack:
         state = {}
-        if url := os.getenv("DATABASE_URL_RUNTIME", "").strip():
+        settings = app.state.settings
+        url = os.getenv("DATABASE_URL_RUNTIME", "").strip()
+        if settings.app_env not in CONSOLE_OTP_ENVIRONMENTS:
+            validate_runtime_url(url, production=settings.app_env == "production")
+        if url:
             state["runtime_pool"] = stack.enter_context(runtime_pool(url))
             state["checkout_slots"] = asyncio.Semaphore(state["runtime_pool"].max_size)
-        settings = get_settings()
         state["planner_budget"] = PlannerBudget(settings)
         if settings.llm_mode == "synthetic_pilot" and settings.groq_api_key:
             state["planner_client"] = await stack.enter_async_context(httpx.AsyncClient())
@@ -40,12 +44,15 @@ async def _lifespan(app: FastAPI):
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    hosted = settings.app_env not in CONSOLE_OTP_ENVIRONMENTS
     app = FastAPI(
+        openapi_url=None if hosted else "/openapi.json",
         lifespan=_lifespan,
         title="Secure Fintech NL-to-BI Agent API",
         version="0.5.0",
         description="Phase 5 Multi-Portal Auth, Live Telemetry, Admin BI Copilot & Model Training Studio API.",
     )
+    app.state.settings = settings
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.cors_origins),
@@ -76,45 +83,50 @@ def create_app() -> FastAPI:
         # Validation details can include raw passwords, role approval codes and query text.
         return JSONResponse(status_code=422, content={"detail": "Check the fields and try again."})
 
+    @app.exception_handler(psycopg.Error)
+    async def database_error(_request: Request, _error: psycopg.Error) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": "Database service unavailable."})
+
+    @app.get("/livez", tags=["health"])
+    async def livez() -> JSONResponse:
+        return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
+
     @app.get("/healthz", tags=["health"])
-    def healthz() -> dict[str, str]:
-        with connect_runtime() as conn:
-            row = conn.execute(
-                """SELECT current_setting('server_version'), to_regclass('auth_core.admin_invitations') IS NOT NULL,
-                   to_regclass('agent_core.studio_published_guidance') IS NOT NULL,
-                   to_regclass('auth_core.admin_signins') IS NOT NULL
-                   AND to_regclass('auth_core.admin_security_events') IS NOT NULL
-                   AND to_regclass('auth_core.request_budgets') IS NOT NULL
-                   AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='auth_core'
-                               AND table_name='refresh_sessions' AND column_name='device')
-                   AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('auth_core.users')
-                               AND tgname='cancel_pending_signins' AND tgenabled IN ('O','A')),
-                   to_regclass('auth_core.membership_events') IS NOT NULL
-                   AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='auth_core'
-                               AND table_name='users' AND column_name='membership_revision'),
-                   to_regclass('auth_core.password_recovery') IS NOT NULL
-                   AND to_regprocedure('auth_core.rotate_password(uuid,uuid,text,text,uuid,text)') IS NOT NULL
-                   AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('auth_core.users')
-                               AND tgname='cancel_recovery' AND tgenabled IN ('O','A')),
-                   to_regclass('auth_core.workspace_invitations') IS NOT NULL
-                   AND to_regprocedure('auth_core.match_workspace_invite(uuid,text,uuid)') IS NOT NULL,
-                   to_regclass('auth_core.access_history') IS NOT NULL"""
-            ).fetchone()
-        if row is None or not row[1]:
-            raise HTTPException(status_code=503, detail="Account access migration 008 is required.")
-        if not row[2]:
-            raise HTTPException(status_code=503, detail="Model Studio migration 009 is required.")
-        if not row[3]:
-            raise HTTPException(status_code=503, detail="Account security migration 013 is required.")
-        if not row[4]:
-            raise HTTPException(status_code=503, detail="Workspace membership migration 014 is required.")
-        if not row[5]:
-            raise HTTPException(status_code=503, detail="Password recovery migration 015 is required.")
-        if not row[6]:
-            raise HTTPException(status_code=503, detail="Workspace invitations migration 016 is required.")
-        if not row[7]:
-            raise HTTPException(status_code=503, detail="Access history migration 017 is required.")
-        return {"status": "ok", "postgres_version": row[0]}
+    @app.get("/readyz", tags=["health"])
+    def readyz(request: Request) -> JSONResponse:
+        pool = getattr(request.state, "runtime_pool", None)
+        try:
+            with connect_runtime(pool, timeout=2) as conn:
+                conn.execute("SET LOCAL statement_timeout = '2s'")
+                row = conn.execute(
+                    """SELECT to_regclass('auth_core.admin_invitations') IS NOT NULL,
+                       to_regclass('agent_core.studio_published_guidance') IS NOT NULL,
+                       to_regclass('auth_core.admin_signins') IS NOT NULL
+                       AND to_regclass('auth_core.admin_security_events') IS NOT NULL
+                       AND to_regclass('auth_core.request_budgets') IS NOT NULL
+                       AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='auth_core'
+                                   AND table_name='refresh_sessions' AND column_name='device')
+                       AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('auth_core.users')
+                                   AND tgname='cancel_pending_signins' AND tgenabled IN ('O','A')),
+                       to_regclass('auth_core.membership_events') IS NOT NULL
+                       AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='auth_core'
+                                   AND table_name='users' AND column_name='membership_revision'),
+                       to_regclass('auth_core.password_recovery') IS NOT NULL
+                       AND to_regprocedure('auth_core.rotate_password(uuid,uuid,text,text,uuid,text)') IS NOT NULL
+                       AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('auth_core.users')
+                                   AND tgname='cancel_recovery' AND tgenabled IN ('O','A')),
+                       to_regclass('auth_core.workspace_invitations') IS NOT NULL
+                       AND to_regprocedure('auth_core.match_workspace_invite(uuid,text,uuid)') IS NOT NULL,
+                       to_regclass('auth_core.access_history') IS NOT NULL"""
+                ).fetchone()
+                ready = bool(row and all(row))
+        except (RuntimeError, psycopg.Error, PoolTimeout):
+            ready = False
+        return JSONResponse(
+            {"status": "ok" if ready else "unavailable"},
+            status_code=200 if ready else 503,
+            headers={"Cache-Control": "no-store"},
+        )
 
     return app
 

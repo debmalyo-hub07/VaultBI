@@ -70,6 +70,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     settings: Settings = get_settings()
+    if settings.app_env == "production":
+        if args.seed_demo or args.email.lower().endswith("@fintech-bi.local"):
+            parser.error("Production requires an explicit administrator email and forbids demo accounts.")
     admin_pw = os.getenv("BOOTSTRAP_ADMIN_PASSWORD", "").strip()
     if not admin_pw:
         admin_pw = getpass.getpass(f"Enter password for admin '{args.username}' (min 10 chars): ")
@@ -81,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
             (settings.default_tenant_id,),
         ).fetchone():
             parser.error("An administrator already exists. Use Admin Invitations in the portal.")
-        admin_id = upsert_verified_user(
+        upsert_verified_user(
             conn,
             username=args.username,
             email=args.email,
@@ -89,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
             role="admin",
             tenant_id=settings.default_tenant_id,
         )
-        print(f"Bootstrapped verified admin '{args.username}' (user_id={admin_id})")
+        print("Verified administrator created.")
 
         if args.seed_demo:
             demo_pw = os.getenv("BOOTSTRAP_DEMO_PASSWORD", "").strip()
@@ -97,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
                 demo_pw = getpass.getpass("Enter shared password for demo RBAC accounts (min 10 chars): ")
             for role_name in ("finance_analyst", "compliance_officer", "executive_viewer"):
                 demo_user = f"demo_{role_name}"
-                uid = upsert_verified_user(
+                upsert_verified_user(
                     conn,
                     username=demo_user,
                     email=f"{demo_user}@fintech-bi.local",
@@ -105,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
                     role=role_name,
                     tenant_id=settings.default_tenant_id,
                 )
-                print(f"Bootstrapped verified {role_name} '{demo_user}' (user_id={uid})")
+                print(f"Verified demo role created: {role_name}")
     return 0
 
 

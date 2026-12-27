@@ -1,6 +1,18 @@
 import { createHash } from "node:crypto";
 
-export const FASTAPI_INTERNAL_URL = process.env.FASTAPI_INTERNAL_URL || "http://127.0.0.1:8000";
+export function backendOrigin(value: string): string {
+  try {
+    const url = new URL(value);
+    const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    if ((url.protocol === "https:" || (loopback && url.protocol === "http:")) &&
+        (value === url.origin || value === url.origin + "/")) return url.origin;
+  } catch {
+    // URL parser errors may contain credentials.
+  }
+  throw new Error("FASTAPI_INTERNAL_URL must be an HTTPS origin or a loopback HTTP origin.");
+}
+
+export const FASTAPI_INTERNAL_URL = backendOrigin(process.env.FASTAPI_INTERNAL_URL || "http://127.0.0.1:8000");
 export type Portal = "user" | "admin";
 
 interface RefreshResult {

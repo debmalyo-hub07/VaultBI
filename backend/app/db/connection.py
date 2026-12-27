@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from typing import Iterator
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict
 from psycopg_pool import ConnectionPool
 
 from app.environment import load_project_environment
@@ -101,9 +102,25 @@ def _reset_runtime(conn: psycopg.Connection) -> None:
         conn.autocommit = False
 
 
+def validate_runtime_url(url: str, *, production: bool) -> None:
+    """Validate hosted API configuration without connecting or echoing a DSN."""
+    if any(os.getenv(key, "").strip() for key in ("DATABASE_URL_DIRECT", "DATABASE_URL_POOLER")):
+        raise RuntimeError("Keep operator database credentials outside the hosted API process.")
+    try:
+        params = conninfo_to_dict(url)
+    except (psycopg.Error, ValueError):
+        raise RuntimeError("Invalid DATABASE_URL_RUNTIME.") from None
+    if (not all(params.get(key) for key in ("host", "dbname", "user"))
+            or params.get("service") or params["user"].lower() in {"postgres", "neondb_owner", "vaultbi_api"}
+            or params.get("password") == "YOUR_PASSWORD"
+            or params.get("sslmode") != "verify-full"
+            or (production and params["dbname"].lower().startswith("vaultbi_test"))):
+        raise RuntimeError("Hosted DATABASE_URL_RUNTIME requires a dedicated login, database and sslmode=verify-full.")
+
+
 def runtime_pool(url: str) -> ConnectionPool:
     return ConnectionPool(
-        url, kwargs={"prepare_threshold": None}, min_size=0, max_size=8,
+        url, kwargs={"prepare_threshold": None, "connect_timeout": 5}, min_size=0, max_size=8,
         timeout=5, max_idle=60, open=False, reset=_reset_runtime,
         check=ConnectionPool.check_connection,
     )

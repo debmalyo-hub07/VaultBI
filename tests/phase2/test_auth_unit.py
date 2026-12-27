@@ -603,3 +603,91 @@ def test_workspace_email_templates_keep_the_private_entry_and_codes_out():
             assert "48 hours" in message.text and "https://workspace.example/signup" in message.html
         if event == "review":
             assert "Users & Access" in message.text and "https://workspace.example" not in content
+
+
+@pytest.fixture
+def hosted_api(monkeypatch):
+    from app.main import create_app
+
+    for name in ("GOOGLE_SIGN_IN_CLIENT_ID", "GOOGLE_SIGN_IN_CLIENT_SECRET", "CORS_ORIGINS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in dict(
+        APP_ENV="production", APP_PUBLIC_ORIGIN="https://app.example.test",
+        EMAIL_OTP_PROVIDER="brevo", BREVO_API_KEY="synthetic", BREVO_SENDER_EMAIL="sender@example.test",
+        JWT_SECRET_KEY="a" * 40, OTP_HMAC_SECRET="b" * 40, LLM_MODE="off",
+        DATABASE_URL_RUNTIME="host=db.example.test user=runtime dbname=app sslmode=verify-full",
+    ).items():
+        monkeypatch.setenv(name, value)
+    return create_app
+
+
+@pytest.mark.parametrize("name,value", [
+    ("APP_ENV", ""), ("APP_ENV", "prodution"), ("LLM_MODE", "synthetic_pilot"),
+    ("CORS_ORIGINS", "https://elsewhere.example.test"), ("APP_PUBLIC_ORIGIN", "https://localhost"),
+    ("APP_PUBLIC_ORIGIN", "https://127.0.0.1"), ("APP_PUBLIC_ORIGIN", "https://bad%00.example.test"),
+    ("GOOGLE_SIGN_IN_CLIENT_SECRET", "private-marker"), ("MAX_EXPLAIN_COST", "nan"),
+    ("MAX_QUERY_ROWS", "0"), ("STATEMENT_TIMEOUT_MS", "0"), ("MAX_PLAN_ROWS", "-1"),
+])
+def test_hosted_config_rejected(hosted_api, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError) as caught:
+        hosted_api()
+    assert "private-marker" not in str(caught.value)
+
+
+@pytest.mark.parametrize("name,value", [
+    ("DATABASE_URL_RUNTIME", ""), ("DATABASE_URL_RUNTIME", "private-marker"),
+    ("DATABASE_URL_RUNTIME", "host=db user=runtime dbname=app sslmode=disable"),
+    ("DATABASE_URL_RUNTIME", "host=db user=postgres dbname=app sslmode=verify-full"),
+    ("DATABASE_URL_RUNTIME", "host=db user=runtime dbname=vaultbi_test_a sslmode=verify-full"),
+    ("DATABASE_URL_DIRECT", "private-marker"), ("DATABASE_URL_POOLER", "private-marker"),
+])
+def test_hosted_startup_rejects_unsafe_database(hosted_api, monkeypatch, name, value):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv(name, value)
+    with pytest.raises(RuntimeError) as caught, TestClient(hosted_api()):
+        pytest.fail("Unsafe deployment started")
+    assert "private-marker" not in str(caught.value)
+
+
+def test_hosted_probes_and_docs(hosted_api, monkeypatch):
+    from contextlib import contextmanager
+    from unittest.mock import Mock
+
+    import psycopg
+    from fastapi.testclient import TestClient
+
+    conn = Mock()
+
+    @contextmanager
+    def runtime(pool, timeout):
+        assert pool is not None and timeout == 2
+        yield conn
+
+    monkeypatch.setattr("app.main.connect_runtime", runtime)
+    with TestClient(hosted_api()) as client:
+        assert client.get("/docs").status_code == client.get("/openapi.json").status_code == 404
+        assert client.get("/livez").json() == {"status": "ok"}
+        conn.execute.assert_not_called()
+        for row in [None, (True, False), psycopg.OperationalError("private-marker")]:
+            conn.execute.return_value.fetchone.side_effect = [row]
+            response = client.get("/readyz")
+            assert response.status_code == 503 and response.json() == {"status": "unavailable"}
+            assert response.headers["cache-control"] == "no-store"
+        conn.execute.return_value.fetchone.side_effect = [(True,) * 7]
+        assert client.get("/healthz").json() == {"status": "ok"}
+
+
+def test_production_seeding_disabled(hosted_api, monkeypatch):
+    from app.auth import bootstrap
+    from app.ingestion import verified_importer
+
+    monkeypatch.setattr(bootstrap, "connect_direct", lambda: pytest.fail("unexpected database access"))
+    monkeypatch.setattr(verified_importer, "connect_direct", lambda: pytest.fail("unexpected database access"))
+    with pytest.raises(SystemExit):
+        bootstrap.main(["--seed-demo", "--email", "admin@example.test"])
+    with pytest.raises(RuntimeError, match="Synthetic ingestion"):
+        verified_importer.run_verified_ingestion_pipeline()
+    with pytest.raises(RuntimeError, match="Synthetic ingestion"):
+        verified_importer.seed_synthetic_acquiring_ledger(None, tenant_id=uuid.uuid4())
