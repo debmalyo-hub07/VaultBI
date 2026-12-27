@@ -88,7 +88,17 @@ def create_app() -> FastAPI:
                    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='auth_core'
                                AND table_name='refresh_sessions' AND column_name='device')
                    AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('auth_core.users')
-                               AND tgname='cancel_pending_signins' AND tgenabled IN ('O','A'))"""
+                               AND tgname='cancel_pending_signins' AND tgenabled IN ('O','A')),
+                   to_regclass('auth_core.membership_events') IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='auth_core'
+                               AND table_name='users' AND column_name='membership_revision'),
+                   to_regclass('auth_core.password_recovery') IS NOT NULL
+                   AND to_regprocedure('auth_core.rotate_password(uuid,uuid,text,text,uuid,text)') IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('auth_core.users')
+                               AND tgname='cancel_recovery' AND tgenabled IN ('O','A')),
+                   to_regclass('auth_core.workspace_invitations') IS NOT NULL
+                   AND to_regprocedure('auth_core.match_workspace_invite(uuid,text,uuid)') IS NOT NULL,
+                   to_regclass('auth_core.access_history') IS NOT NULL"""
             ).fetchone()
         if row is None or not row[1]:
             raise HTTPException(status_code=503, detail="Account access migration 008 is required.")
@@ -96,6 +106,14 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=503, detail="Model Studio migration 009 is required.")
         if not row[3]:
             raise HTTPException(status_code=503, detail="Account security migration 013 is required.")
+        if not row[4]:
+            raise HTTPException(status_code=503, detail="Workspace membership migration 014 is required.")
+        if not row[5]:
+            raise HTTPException(status_code=503, detail="Password recovery migration 015 is required.")
+        if not row[6]:
+            raise HTTPException(status_code=503, detail="Workspace invitations migration 016 is required.")
+        if not row[7]:
+            raise HTTPException(status_code=503, detail="Access history migration 017 is required.")
         return {"status": "ok", "postgres_version": row[0]}
 
     return app

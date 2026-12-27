@@ -153,7 +153,19 @@ def test_google_first_requires_google_confirmation_before_setting_password(monke
     ))
     credentials = {"identifier": email, "password": PASSWORD}
     client = google_client
-    assert callback(client, begin(client, "signup")) == "/workspace"
+    assert callback(client, begin(client, "signup")) == "/login?google=pending"
+    assert callback(client, begin(client, "login")) == "/login?google=pending"
+    assert "access_token" not in client.cookies and "refresh_token" not in client.cookies
+    assert client.get(AUTH + "/me").status_code == 401
+    with connect_direct() as db:
+        accounts = db.execute(
+            "SELECT user_id, membership, password_hash FROM auth_core.users WHERE tenant_id=%s AND email=%s",
+            (google_settings.default_tenant_id, email),
+        ).fetchall()
+        assert len(accounts) == 1 and accounts[0][1:] == ("pending", None)
+        # Model the approval exercised through the real admin API in the membership tests.
+        db.execute("UPDATE auth_core.users SET membership='approved' WHERE user_id=%s", (accounts[0][0],))
+    assert callback(client, begin(client, "login")) == "/workspace"
     user = client.get(AUTH + "/me").json()
     assert user["is_verified"] and user["role"] == "executive_viewer"
     assert client.get(GOOGLE + "/account").json() == {

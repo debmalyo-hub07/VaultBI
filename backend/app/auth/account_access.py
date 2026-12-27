@@ -24,13 +24,13 @@ def account_profile(conn: psycopg.Connection, actor: AuthenticatedUser, display_
                 (display_name.strip() or None, actor.user_id, actor.tenant_id),
             )
         row = conn.execute(
-            """SELECT display_name, username, email, role, is_verified FROM auth_core.users
+            """SELECT display_name, username, email, role, is_verified, password_hash IS NOT NULL FROM auth_core.users
                WHERE user_id = %s AND tenant_id = %s""",
             (actor.user_id, actor.tenant_id),
         ).fetchone()
     if row is None:
         raise AuthServiceError(401, "Account is unavailable.")
-    return dict(zip(("display_name", "username", "email", "role", "is_verified"), row, strict=True))
+    return dict(zip(("display_name", "username", "email", "role", "is_verified", "has_password"), row, strict=True))
 
 
 def _lock_admin_access(conn: psycopg.Connection, tenant_id: uuid.UUID) -> None:
@@ -51,12 +51,12 @@ def confirm_admin_password(conn: psycopg.Connection, actor: AuthenticatedUser, p
 
 def _record_event(
     conn: psycopg.Connection, tenant_id: uuid.UUID, actor_id: uuid.UUID,
-    event: str, invitation_id: uuid.UUID | None = None,
+    event: str, invitation_id: uuid.UUID | None = None, target_user_id: uuid.UUID | None = None,
 ) -> None:
     conn.execute(
-        """INSERT INTO auth_core.admin_access_events (event_id, tenant_id, invitation_id, actor_id, event)
-           VALUES (%s, %s, %s, %s, %s)""",
-        (uuid.uuid4(), tenant_id, invitation_id, actor_id, event),
+        """INSERT INTO auth_core.admin_access_events (event_id, tenant_id, invitation_id, actor_id, event, target_user_id)
+           VALUES (%s, %s, %s, %s, %s, %s)""",
+        (uuid.uuid4(), tenant_id, invitation_id, actor_id, event, target_user_id),
     )
 
 
@@ -67,6 +67,7 @@ def _change_admin_access(
     promoting = role == "admin"
     conn.execute(
         """UPDATE auth_core.users SET role = %s, admin_allowed = %s, is_verified = (is_verified OR %s),
+               membership = 'approved', membership_revision = membership_revision + 1,
                verified_at = COALESCE(verified_at, CASE WHEN %s THEN now() END)
                WHERE user_id = %s AND tenant_id = %s""",
         (role, promoting, promoting, promoting, user_id, tenant_id),
@@ -149,7 +150,7 @@ def issue_admin_invitation(
         if target_user_id:
             target = conn.execute(
                 """SELECT email, role FROM auth_core.users WHERE user_id = %s AND tenant_id = %s
-                   AND is_active AND is_verified""",
+                   AND is_active AND is_verified AND membership='approved' AND password_hash IS NOT NULL""",
                 (target_user_id, actor.tenant_id),
             ).fetchone()
             if target is None or target[1] == "admin":
@@ -159,6 +160,9 @@ def issue_admin_invitation(
             if not email:
                 raise AuthServiceError(422, "Enter the recipient's email address.")
             email = email.strip().lower()
+            if conn.execute("SELECT auth_core.match_workspace_invite(%s,%s,NULL)",
+                            (actor.tenant_id, email)).fetchone()[0]:
+                raise AuthServiceError(409, "Revoke the pending workspace invitation first.")
             existing = conn.execute(
                 "SELECT 1 FROM auth_core.users WHERE email_lower = %s",
                 (email,),
@@ -245,7 +249,8 @@ def accept_admin_invitation(
             if user_id:
                 target = conn.execute(
                     """SELECT role, password_hash FROM auth_core.users WHERE user_id = %s AND tenant_id = %s
-                       AND email_lower = lower(%s) AND is_verified AND is_active FOR UPDATE""",
+                       AND email_lower = lower(%s) AND is_verified AND is_active
+                       AND membership='approved' AND password_hash IS NOT NULL FOR UPDATE""",
                     (user_id, tenant_id, email),
                 ).fetchone()
                 failed = target is None or target[0] == "admin" or not verify_password(password, target[1])
@@ -281,6 +286,70 @@ def accept_admin_invitation(
         raise AuthServiceError(403, "Confirm the password of the invited account.")
 
 
+_TRANSITIONS = {
+    "pending": {"approve": "approved", "remove": "removed"},
+    "approved": {"suspend": "suspended", "remove": "removed"},
+    "suspended": {"restore": "approved", "remove": "removed"},
+    "removed": {"reopen": "pending"},
+}
+
+
+def change_membership(
+    conn: psycopg.Connection, actor: AuthenticatedUser, target_id: uuid.UUID, *,
+    action: str, revision: int, password: str, reason: str,
+) -> tuple[str, str]:
+    """Change workspace access without erasing the identity or granting elevated roles."""
+    if actor.role != "admin" or actor.user_id == target_id:
+        raise AuthServiceError(403, "Choose a workspace member other than yourself.")
+    note = scan_and_redact(reason.strip(), redact_emails=True).redacted_text[:280]
+    if not note:
+        raise AuthServiceError(422, "Enter a reason for this change.")
+    with conn.transaction():
+        _lock_admin_access(conn, actor.tenant_id)
+        confirm_admin_password(conn, actor, password)
+        with actor_transaction(conn, actor.tenant_id, actor.user_id, actor.role):
+            target = conn.execute(
+                """SELECT role, membership, membership_revision FROM auth_core.users
+                   WHERE user_id=%s AND tenant_id=%s AND is_active AND is_verified
+                     AND role <> 'admin' AND NOT admin_allowed FOR UPDATE""",
+                (target_id, actor.tenant_id),
+            ).fetchone()
+            if target is None:
+                raise AuthServiceError(404, "Verified workspace member unavailable.")
+            role, previous, current = target
+            state = _TRANSITIONS[previous].get(action)
+            if revision != current or not state or (action == "approve" and role != "executive_viewer"):
+                raise AuthServiceError(409, "Refresh the directory and review the current membership.")
+            conn.execute(
+                """UPDATE auth_core.users SET membership=%s, membership_revision=membership_revision+1
+                   WHERE user_id=%s AND tenant_id=%s""", (state, target_id, actor.tenant_id),
+            )
+            if state == "removed" and role != "executive_viewer":
+                conn.execute("UPDATE auth_core.users SET role='executive_viewer' WHERE user_id=%s", (target_id,))
+                conn.execute(
+                    """INSERT INTO auth_core.role_change_audit
+                       (change_id,tenant_id,target_user_id,changed_by_user_id,old_role,new_role)
+                       VALUES (%s,%s,%s,%s,%s,'executive_viewer')""",
+                    (uuid.uuid4(), actor.tenant_id, target_id, actor.user_id, role),
+                )
+            conn.execute(
+                "UPDATE auth_core.refresh_sessions SET revoked_at=now() WHERE user_id=%s AND revoked_at IS NULL",
+                (target_id,),
+            )
+            conn.execute(
+                """UPDATE auth_core.admin_invitations SET revoked_at=now()
+                   WHERE tenant_id=%s AND target_user_id=%s AND accepted_at IS NULL AND revoked_at IS NULL""",
+                (actor.tenant_id, target_id),
+            )
+            conn.execute(
+                """INSERT INTO auth_core.membership_events
+                   (event_id,tenant_id,target_user_id,actor_id,previous_state,new_state,revision,reason)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (uuid.uuid4(), actor.tenant_id, target_id, actor.user_id, previous, state, current + 1, note),
+            )
+    return state, previous
+
+
 def remove_admin_access(
     conn: psycopg.Connection, actor: AuthenticatedUser, target_user_id: uuid.UUID, password: str,
 ) -> None:
@@ -304,4 +373,4 @@ def remove_admin_access(
         if other is None:
             raise AuthServiceError(409, "The last active administrator cannot be removed.")
         _change_admin_access(conn, actor.tenant_id, target_user_id, actor.user_id, "admin", "executive_viewer")
-        _record_event(conn, actor.tenant_id, actor.user_id, "admin_removed")
+        _record_event(conn, actor.tenant_id, actor.user_id, "admin_removed", target_user_id=target_user_id)

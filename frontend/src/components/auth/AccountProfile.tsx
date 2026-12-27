@@ -10,6 +10,7 @@ import { useTheme } from "@/components/theme-provider";
 import { VaultBrand } from "@/components/VaultBrand";
 import { SessionActivity } from "./SessionActivity";
 import { AdminSecurity } from "./AdminSecurity";
+import { PasswordForm } from "./PasswordForm";
 import { GoogleAccountControls } from "./GoogleAccountControls";
 
 export function AccountProfile({ admin = false }: { admin?: boolean }) {
@@ -139,6 +140,21 @@ export function AccountProfile({ admin = false }: { admin?: boolean }) {
                 </dl>
               </section>
             </div>
+            <details className="profile-card">
+              <summary className="cursor-pointer font-semibold">Getting started with your role</summary>
+              <p className="mt-3 text-sm text-[var(--text-secondary)]">{{
+                admin: "Review pending members in Users & Access. Verify each person's workspace eligibility before approving. Use Governance to review paused queries.",
+                executive_viewer: "Begin with aggregate trends in Overview. Ask Copilot how settled volume changed over the last 30 days. Small cohorts may be withheld.",
+                finance_analyst: "Check the currency and date range in Overview. Ask Copilot for daily settled USD volume, then inspect the receipt before reconciling totals.",
+                compliance_officer: "Start with a time-bounded dispute summary in Copilot. Review the query receipt and filters before investigating a risk signal.",
+              }[profile.role]}</p>
+            </details>
+            {profile.has_password && (
+              <details className="profile-card">
+                <summary className="cursor-pointer font-semibold">Change password</summary>
+                <PasswordForm admin={admin} onSuccess={() => window.location.replace(admin ? "/" : "/login")} />
+              </details>
+            )}
             {admin ? <AdminSecurity /> : <GoogleAccountControls />}
           </div>
         )}

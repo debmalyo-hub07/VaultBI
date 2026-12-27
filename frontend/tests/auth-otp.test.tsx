@@ -97,7 +97,7 @@ it("locks resend while verifying and replaces the verification page after succes
   expect(button("Verify Account")).toBeDisabled();
   expect(button("Resend Code")).toBeDisabled();
   await act(async () => { await jest.advanceTimersByTimeAsync(900); });
-  expect(router.replace).toHaveBeenCalledWith("/login");
+  expect(router.replace).toHaveBeenCalledWith("/pending");
 });
 
 it("cancels a pending redirect if the user leaves after verification", async () => {

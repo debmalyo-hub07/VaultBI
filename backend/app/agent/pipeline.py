@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -109,6 +110,27 @@ class PlanningHooks:
     resume: Callable[[], Awaitable[Any]]
 
 
+async def _db_call(operation, *args, **kwargs):
+    """Run one synchronous operation at a time on the leased session.
+
+    A disconnect must not return the session to the pool while the worker owns it.
+    """
+    work = asyncio.get_running_loop().run_in_executor(None, partial(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not work.cancelled():
+            work.exception()
+        raise
+
+
 async def run_bi_agent_turn(
     conn: Any,
     *,
@@ -129,7 +151,8 @@ async def run_bi_agent_turn(
     dlp_res = scan_and_redact(question, redact_emails=True)
     question_redacted = dlp_res.redacted_text
 
-    memory = load_thread_memory(
+    memory = await _db_call(
+        load_thread_memory,
         conn,
         thread_id=thread_id,
         tenant_id=tenant_id,
@@ -142,8 +165,8 @@ async def run_bi_agent_turn(
     save_message = partial(save_chat_message, context_generation=memory.generation)
     blocked_dlp_findings = [f for f in dlp_res.findings if f.finding_type in ("PAN", "SSN", "CVV")]
     guard_res = await router.check_prompt_guard(question_redacted) if not blocked_dlp_findings else None
-    save_message(
-        conn, thread_id=tid, tenant_id=tenant_id, user_id=user_id, user_role=user_role,
+    await _db_call(
+        save_message, conn, thread_id=tid, tenant_id=tenant_id, user_id=user_id, user_role=user_role,
         role="user", content_redacted=question_redacted,
         status="blocked" if blocked_dlp_findings or (guard_res and guard_res.blocked) else "completed",
     )
@@ -252,10 +275,12 @@ async def run_bi_agent_turn(
                   if router.configured_for(tenant_id) else None)
     if local_plan is None:
         static_prefix = build_static_semantic_prompt(user_role)
-        golden_examples = retrieve_golden_examples(
+        golden_examples = await _db_call(
+            retrieve_golden_examples,
             conn, question=question_redacted, role=user_role, tenant_id=tenant_id, user_id=user_id, limit=1,
         )
-        published_guidance = retrieve_published_guidance(
+        published_guidance = await _db_call(
+            retrieve_published_guidance,
             conn, tenant_id=tenant_id, user_id=user_id, role=user_role, question=question_redacted,
         ) if router.configured_for(tenant_id) else []
 
@@ -371,7 +396,8 @@ async def run_bi_agent_turn(
             return
 
         yield AgentStreamEvent("data-stage-status", {"stage": "validating", "label": "Running PostgreSQL EXPLAIN cost check"})
-        explain_res = run_explain_guard(
+        explain_res = await _db_call(
+            run_explain_guard,
             conn,
             normalized_sql=ast_res.normalized_sql,
             db_role=cap.db_role,
@@ -506,14 +532,17 @@ async def run_bi_agent_turn(
         return
 
     yield AgentStreamEvent("data-stage-status", {"stage": "executing", "label": "Executing tenant-isolated read-only SQL"})
-    with actor_transaction(conn, tenant_id, user_id, user_role):
-        cols, raw_rows, exec_ms = execute_readonly_sql(
-            conn,
-            normalized_sql=ast_res.normalized_sql,
-            db_role=cap.db_role,
-            tenant_id=tenant_id,
-            statement_timeout_ms=settings.statement_timeout_ms,
-        )
+    def execute_checked():
+        with actor_transaction(conn, tenant_id, user_id, user_role):
+            return execute_readonly_sql(
+                conn,
+                normalized_sql=ast_res.normalized_sql,
+                db_role=cap.db_role,
+                tenant_id=tenant_id,
+                statement_timeout_ms=settings.statement_timeout_ms,
+            )
+
+    cols, raw_rows, exec_ms = await _db_call(execute_checked)
 
     # Keep the complete bounded reporting series in both the table and chart.
     preview_limit = settings.max_query_rows if "effective_date" in cols and "gpv_minor" in cols else 50
@@ -532,8 +561,8 @@ async def run_bi_agent_turn(
     )
     executed_at = datetime.now(timezone.utc).isoformat()
     snapshot = build_query_result_snapshot(cols, raw_rows) if cap.can_export_csv else None
-    audit_id = write_query_audit_log(
-        conn,
+    audit_id = await _db_call(
+        write_query_audit_log, conn,
         tenant_id=tenant_id,
         user_id=user_id,
         user_role=user_role,
@@ -574,7 +603,8 @@ async def run_bi_agent_turn(
         "rows": math_res.preview_rows,
         "vega_lite_spec": vega_spec,
     }
-    context_written = save_message(
+    context_written = await _db_call(
+        save_message,
         conn,
         thread_id=tid,
         tenant_id=tenant_id,

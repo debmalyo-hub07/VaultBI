@@ -136,6 +136,15 @@ it("rejects a misconfigured consent destination and restores the sign-in button"
   expect(button(/with Google/)).toBeEnabled();
 });
 
+it("explains pending Google access without opening the workspace", async () => {
+  history.replaceState(null, "", "/login?google=pending");
+  reply("/api/session", {}, 401);
+  reply(google + "status", { enabled: true });
+  render(<Login />);
+  expect(await screen.findByRole("status")).toHaveTextContent("Workspace approval is pending");
+  expect(router.replace).not.toHaveBeenCalled();
+});
+
 it("keeps password sign-in available after cancelled Google consent and a provider outage", async () => {
   history.replaceState(null, "", "/login?google=failed");
   reply("/api/session", {}, 401);

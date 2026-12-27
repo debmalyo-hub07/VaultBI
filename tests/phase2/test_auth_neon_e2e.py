@@ -24,8 +24,16 @@ class _RecordingOtpSender:
         self.sent: list[tuple[str, str]] = []
         self.invitations = []
         self.alerts = []
+        self.workspace = []
+
+    def send_workspace(self, *, to_email, message):
+        self.workspace.append((to_email, message))
+        return "submitted"
 
     def send_security_alert(self, *, to_email):
+        self.alerts.append(to_email)
+
+    def send_password_changed(self, *, to_email):
         self.alerts.append(to_email)
 
     def send_admin_invitation(self, *, to_email: str, link: str) -> None:
@@ -39,6 +47,7 @@ class _RecordingOtpSender:
         otp_code: str,
         expires_minutes: int,
         role_change: bool = False,
+        recovery: bool = False,
     ) -> str:
         self.sent.append((to_email, otp_code))
         return f"test:{to_email}"
@@ -146,7 +155,12 @@ def test_signup_otp_lockout_login_rbac_and_admin_promotion_on_neon() -> None:
     assert unknown.status_code == 200 and unknown.json() == res_resend.json()
     second_otp = recorder.sent[-1][1]
 
-    # 4. Verify fresh OTP -> login succeeds with persistent HttpOnly cookies
+    # 4. Verification establishes identity. Only approval unlocks workspace sessions.
+    reviewer = TestClient(app)
+    assert admin_flow.login(reviewer, admin_flow.login_url, {"identifier": admin_email, "password": password}).status_code == 200
+    membership = f"/api/v1/admin/users/{target_user_id}/membership"
+    decision = {"action": "approve", "revision": 0, "reason": "Verified pilot member", "password": password}
+    assert reviewer.patch(membership, json=decision).status_code == 404
     res_verify = client.post(
         "/api/v1/auth/verify-otp",
         json={"verification_ref": signup_body["verification_ref"], "otp_code": second_otp},
@@ -157,6 +171,16 @@ def test_signup_otp_lockout_login_rbac_and_admin_promotion_on_neon() -> None:
         "/api/v1/auth/verify-otp", json={"email": user_email, "otp_code": second_otp},
     )
     assert repeated_verification.status_code == 400
+
+    pending_login = client.post("/api/v1/auth/login", json={"identifier": user_email, "password": password})
+    assert pending_login.status_code == 403 and "pending" in pending_login.json()["detail"]
+    assert "access_token" not in client.cookies and "refresh_token" not in client.cookies
+    assert client.get("/api/v1/bi/capabilities").status_code == 401
+    assert client.patch(membership, json=decision).status_code in (401, 403)
+    assert reviewer.patch(membership, json={**decision, "password": "incorrect"}).status_code == 403
+    assert reviewer.patch(membership, json=decision).json() == {"membership": "approved"}
+    assert reviewer.patch(membership, json=decision).status_code == 409
+    assert reviewer.post("/api/v1/auth/admin/logout").status_code == 200
 
     res_login = client.post(
         "/api/v1/auth/login",
@@ -616,9 +640,459 @@ def test_security_migration_runtime_permissions_and_health():
     from app.main import create_app
     assert TestClient(create_app()).get("/healthz").status_code == 200
     with connect_runtime() as db:
-        for table in ("admin_signins", "admin_security_events", "request_budgets"):
+        for table in ("admin_signins", "admin_security_events", "request_budgets", "membership_events"):
             for role in ("bi_readonly_role", "bi_exec_role"):
                 assert not db.execute("SELECT has_table_privilege(%s,%s,'SELECT')",
                                       (role, "auth_core." + table)).fetchone()[0]
         assert not db.execute("SELECT has_column_privilege(current_user,'auth_core.users','password_hash','UPDATE')").fetchone()[0]
         assert not db.execute("SELECT has_table_privilege(current_user,'auth_core.admin_security_events','UPDATE')").fetchone()[0]
+        for permission in ("UPDATE", "DELETE", "SELECT"):
+            assert not db.execute("SELECT has_table_privilege(current_user,'auth_core.membership_events',%s)", (permission,)).fetchone()[0]
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_membership_lifecycle_is_tenant_scoped_and_revokes_sessions(admin_pair):
+    app, sender, accounts = admin_pair
+    admin_id, credentials = accounts[0]
+    admin = TestClient(app)
+    assert admin_flow.login(admin, admin_flow.login_url, credentials).status_code == 200
+    tenant = app.dependency_overrides[get_settings_dep]().default_tenant_id
+    name = "member_" + uuid.uuid4().hex[:12]
+    login = {"identifier": name, "password": uuid.uuid4().hex}
+    with connect_direct() as db:
+        def member(label, tenant_id):
+            return upsert_verified_user(db, username=label, email=label + "@example.test",
+                                        password=login["password"], role="finance_analyst", tenant_id=tenant_id)
+        uid = member(name, tenant)
+        outsider = member("outside_" + name, uuid.uuid4())
+
+    directory = "/api/v1/admin/users"
+    target = f"{directory}/{uid}"
+    def change(action, revision, account=uid):
+        return admin.patch(f"{directory}/{account}/membership", json={
+            "action": action, "revision": revision, "password": credentials["password"], "reason": "Security review",
+        })
+
+    assert change("suspend", 0, admin_id).status_code == 403
+    assert change("suspend", 0, accounts[1][0]).status_code == 404
+    assert change("suspend", 0, outsider).status_code == 404
+    user = TestClient(app)
+    assert user.post("/api/v1/auth/login", json=login).status_code == 200
+    assert user.post(HISTORY, json={}).status_code in (401, 403)
+    assert user.patch(target + "/membership", json={"action": "remove", "revision": 0,
+                      "password": login["password"], "reason": "Denied"}).status_code in (401, 403)
+    approval = {"expected_role": "finance_analyst", "role": "compliance_officer", "password": credentials["password"]}
+    challenge = admin.post(target + "/role/approval", json=approval)
+    assert challenge.status_code == 201
+    proof = {"challenge_id": challenge.json()["challenge_id"], "code": sender.sent[-1][1], "confirmation": "APPROVE"}
+    assert change("suspend", 0).json() == {"membership": "suspended"}
+    assert user.get("/api/v1/auth/me").status_code == 401
+    assert user.post("/api/v1/auth/refresh").status_code == 401
+    assert user.post("/api/v1/auth/login", json=login).status_code == 403
+    assert admin.get(target + "/dashboard").status_code == 404
+    assert admin.post(target + "/role/approval", json=approval).status_code == 404
+    assert change("restore", 1).json() == {"membership": "approved"}
+    assert change("suspend", 0).status_code == 409
+    assert admin.patch(target + "/role", json=proof).status_code == 404
+    assert user.get("/api/v1/auth/me").status_code == 401
+    assert user.post("/api/v1/auth/login", json=login).json()["user"]["role"] == "finance_analyst"
+    assert change("remove", 2).json() == {"membership": "removed"}
+    assert user.get("/api/v1/auth/me").status_code == 401
+    assert change("restore", 3).status_code == 409
+    assert change("reopen", 3).json() == {"membership": "pending"}
+    assert user.post("/api/v1/auth/login", json=login).status_code == 403
+    assert change("approve", 4).json() == {"membership": "approved"}
+    account = user.post("/api/v1/auth/login", json=login).json()["user"]
+    assert account["user_id"] == str(uid) and account["role"] == "executive_viewer"
+    with connect_direct() as db:
+        events = db.execute("""SELECT new_state FROM auth_core.membership_events
+                               WHERE target_user_id=%s AND actor_id=%s AND tenant_id=%s ORDER BY revision""",
+                            (uid, admin_id, tenant)).fetchall()
+        assert [row[0] for row in events] == ["suspended", "approved", "removed", "pending", "approved"]
+
+
+RECOVER = "/api/v1/auth/recovery"
+CONFIRM = RECOVER + "/confirm"
+LOGIN = "/api/v1/auth/login"
+
+
+@pytest.fixture
+def recovery_member(admin_pair):
+    app, sender, admins = admin_pair
+    name = "member_" + uuid.uuid4().hex[:12]
+    email = name + "@example.com"
+    password = uuid.uuid4().hex
+    with connect_direct() as db:
+        uid = upsert_verified_user(db, username=name, email=email, password=password, role="finance_analyst",
+                                   tenant_id=app.dependency_overrides[get_settings_dep]().default_tenant_id)
+    return TestClient(app), sender, uid, email, password
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_password_recovery_replaces_code_and_revokes_all_sessions(recovery_member, admin_pair):
+    client, sender, uid, email, old = recovery_member
+    other = TestClient(admin_pair[0])
+    credentials = {"identifier": email, "password": old}
+    for browser in (client, other):
+        assert browser.post(LOGIN, json=credentials).status_code == 200
+    for address in ("missing@example.com", email.upper()):
+        response = client.post(RECOVER, json={"email": address})
+        assert response.status_code == 202 and response.json() == {"status": "requested"}
+    assert len(sender.sent) == 1
+    first = sender.sent[-1][1]
+    client.post(RECOVER, json={"email": email})
+    newest = sender.sent[-1][1]
+    new = uuid.uuid4().hex
+    body = {"email": email, "code": newest, "new_password": new}
+    assert client.post(CONFIRM, json=dict(body, code=first)).status_code == 400
+    assert client.post(CONFIRM, json=dict(body, new_password=old)).status_code == 422
+    assert client.post(CONFIRM, json=body).status_code == 200
+    assert sender.alerts == [email]
+    reviewer = TestClient(admin_pair[0])
+    assert admin_flow.login(reviewer, admin_flow.login_url, admin_pair[2][0][1]).status_code == 200
+    audit = reviewer.post(HISTORY, json={"category": "security", "member_id": str(uid)})
+    assert audit.json()["events"][0]["action"] == "Password reset"
+    assert newest not in audit.text and new not in audit.text
+    assert other.get("/api/v1/auth/me").status_code == 401
+    assert client.post("/api/v1/auth/refresh").status_code == 401
+    assert client.post(CONFIRM, json=body).status_code == 400
+    assert client.post(LOGIN, json=credentials).status_code == 401
+    assert client.post(LOGIN, json=dict(credentials, password=new)).json()["user"]["user_id"] == str(uid)
+    with connect_direct() as db:
+        assert db.execute("SELECT operation FROM auth_core.password_events WHERE user_id=%s", (uid,)).fetchall() == [("reset",)]
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_password_recovery_expiry_lockout_and_membership_change(recovery_member):
+    client, sender, uid, email, _ = recovery_member
+    def request():
+        assert client.post(RECOVER, json={"email": email}).status_code == 202
+        return {"email": email, "code": sender.sent[-1][1], "new_password": uuid.uuid4().hex}
+    body = request()
+    bad = str((int(body["code"]) + 1) % 100000000).zfill(8)
+    for _ in range(3):
+        assert client.post(CONFIRM, json=dict(body, code=bad)).status_code == 400
+    assert client.post(CONFIRM, json=body).status_code == 400
+    body = request()
+    with connect_direct() as db:
+        db.execute("UPDATE auth_core.password_recovery SET expires_at=now() WHERE user_id=%s", (uid,))
+    assert client.post(CONFIRM, json=body).status_code == 400
+    body = request()
+    for state in ("suspended", "approved"):
+        with connect_direct() as db:
+            db.execute("UPDATE auth_core.users SET membership=%s WHERE user_id=%s", (state, uid))
+        assert client.post(CONFIRM, json=body).status_code == 400
+    for _ in range(3):
+        request()
+    assert len(sender.sent) == 5
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+@pytest.mark.parametrize("admin", [False, True])
+def test_password_change_requires_current_password_and_ends_sessions(admin_pair, recovery_member, admin):
+    app, sender, admins = admin_pair
+    client, _, uid, email, old = recovery_member
+    path = "/api/v1/auth/" + ("admin/" if admin else "")
+    if admin:
+        uid, credentials = admins[0]
+        old = credentials["password"]
+        email = credentials["identifier"] + "@example.com"
+        with connect_direct() as db:
+            db.execute("UPDATE auth_core.users SET email=%s WHERE user_id=%s", (email, uid))
+    credentials = {"identifier": email, "password": old}
+    assert admin_flow.login(client, path+"login", credentials).status_code == 200
+    assert client.post(RECOVER, json={"email": email}).status_code == 202
+    assert len(sender.sent) == (0 if admin else 1)
+    new = uuid.uuid4().hex
+    change = path+"profile/password"
+    body = {"current_password": old, "new_password": new}
+    assert client.post(change, json=dict(body,current_password=new)).status_code == 403
+    assert client.post(change, json=dict(body,new_password=old)).status_code == 422
+    assert client.post(change, json=body).status_code == 200
+    assert client.get(path+"me").status_code == 401
+    assert client.post(path+"login", json=credentials).status_code == 401
+    assert admin_flow.login(client, path+"login", dict(credentials,password=new)).status_code == 200
+    if not admin:
+        assert client.post(CONFIRM, json={"email": email, "code": sender.sent[-1][1],
+                                          "new_password": uuid.uuid4().hex}).status_code == 400
+    assert sender.alerts == [email]
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_password_reset_concurrent_redemption(recovery_member, admin_pair):
+    from concurrent.futures import ThreadPoolExecutor
+    client, sender, uid, email, _ = recovery_member
+    client.post(RECOVER, json={"email": email})
+    def redeem(_):
+        return TestClient(admin_pair[0]).post(CONFIRM, json={
+            "email": email, "code": sender.sent[-1][1], "new_password": uuid.uuid4().hex,
+        }).status_code
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert sorted(workers.map(redeem, range(2))) == [200, 400]
+    assert sender.alerts == [email]
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+@pytest.mark.parametrize("condition", ["pending", "suspended", "removed", "disabled", "unverified", "google", "other_workspace"])
+def test_ineligible_recovery_is_private(condition, recovery_member):
+    client, sender, uid, email, original = recovery_member
+    with connect_direct() as db:
+        if condition == "disabled":
+            db.execute("UPDATE auth_core.users SET is_active=false WHERE user_id=%s", (uid,))
+        elif condition == "unverified":
+            db.execute("UPDATE auth_core.users SET is_verified=false,verified_at=NULL WHERE user_id=%s", (uid,))
+        elif condition == "google":
+            db.execute("INSERT INTO auth_core.google_identities(user_id,google_subject) VALUES(%s,%s)", (uid, str(uid)))
+            db.execute("UPDATE auth_core.users SET password_hash=NULL WHERE user_id=%s", (uid,))
+        elif condition == "other_workspace":
+            db.execute("UPDATE auth_core.users SET tenant_id=%s WHERE user_id=%s", (uuid.uuid4(), uid))
+        else:
+            db.execute("UPDATE auth_core.users SET membership=%s WHERE user_id=%s", (condition, uid))
+    response = client.post(RECOVER, json={"email": email})
+    assert response.status_code == 202 and response.json() == {"status": "requested"}
+    assert not sender.sent
+    assert client.post(CONFIRM, json={"email": email, "code": "00000000", "new_password": original}).status_code == 400
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_password_delivery_error_keeps_public_response_and_completed_reset(recovery_member, monkeypatch):
+    from app.auth.email_otp import EmailDeliveryError
+    client, sender, uid, email, original = recovery_member
+    def unavailable(**kwargs):
+        raise EmailDeliveryError("Synthetic outage")
+    with monkeypatch.context() as patch:
+        patch.setattr(sender, "send_otp", unavailable)
+        response = client.post(RECOVER, json={"email": email})
+        assert response.status_code == 202 and response.json() == {"status": "requested"}
+    assert client.post(LOGIN, json={"identifier": email, "password": original}).status_code == 200
+    client.post(RECOVER, json={"email": email})
+    monkeypatch.setattr(sender, "send_password_changed", unavailable)
+    new = uuid.uuid4().hex
+    assert client.post(CONFIRM, json={"email": email, "code": sender.sent[-1][1], "new_password": new}).status_code == 200
+    assert client.post(LOGIN, json={"identifier": email, "password": new}).status_code == 200
+
+
+INVITES = "/api/v1/admin/workspace-invitations"
+
+
+@pytest.fixture
+def invite_workspace(admin_pair):
+    from dataclasses import replace
+    app, sender, accounts = admin_pair
+    settings = replace(app.dependency_overrides[get_settings_dep](), workspace_invite_only=True,
+                       otp_resend_cooldown_seconds=0)
+    app.dependency_overrides[get_settings_dep] = lambda: settings
+    admin = TestClient(app)
+    credentials = accounts[0][1]
+    assert admin_flow.login(admin, admin_flow.login_url, credentials).status_code == 200
+    name = "invite_" + uuid.uuid4().hex[:12]
+    signup = {"username": name, "email": name+"@example.com", "password": uuid.uuid4().hex}
+    invite = {"password": credentials["password"], "email": signup["email"]}
+    return admin, TestClient(app), sender, signup, invite
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_workspace_invitation_recheck_and_review(invite_workspace):
+    admin, member, sender, signup, invite = invite_workspace
+    register = "/api/v1/auth/signup"
+    verify = "/api/v1/auth/verify-otp"
+    assert member.get(INVITES).status_code == 401
+    assert member.post(register, json=signup).status_code == 403
+    assert admin.post(INVITES, json=dict(invite, password="invalid")).status_code == 403
+    invitation = admin.post(INVITES, json=invite)
+    assert invitation.status_code == 201, invitation.text
+    assert sender.workspace[-1][0] == signup["email"] and "/signup" in sender.workspace[-1][1].text
+    assert admin.post(INVITES, json=dict(invite,email=signup["email"].upper())).status_code == 409
+    assert member.post(register, json=dict(signup,email="elsewhere@example.com")).status_code == 403
+    created = member.post(register, json=signup)
+    assert created.status_code == 201
+    uid = created.json()["user_id"]
+    body = {"verification_ref": created.json()["verification_ref"], "otp_code": sender.sent[-1][1]}
+    revoke = INVITES+"/"+invitation.json()["id"]+"/revoke"
+    assert admin.post(revoke, json={"password": invite["password"]}).status_code == 200
+    assert member.post(verify, json=body).status_code == 403
+    assert admin.post(INVITES, json=invite).status_code == 201
+    assert member.post(verify, json=body).status_code == 200
+    assert member.post(verify, json=body).status_code == 400
+    assert "access_token" not in member.cookies
+    rows = admin.get(INVITES).json()
+    assert rows["invite_only"] and [i["status"] for i in rows["invitations"]] == ["accepted", "revoked"]
+    assert [m.subject for _,m in sender.workspace[-3:]] == [
+        "Workspace approval pending", "Membership review requested", "Membership review requested"]
+    assert admin.post(INVITES, json=invite).status_code == 409
+    url = f"/api/v1/admin/users/{uid}/membership"
+    for revision, (action, title) in enumerate([("approve", "approved"), ("suspend", "suspended"),
+                                              ("restore", "approved"), ("remove", "removed"), ("reopen", "pending")]):
+        assert admin.patch(url, json={"revision": revision, "action": action, "password": invite["password"],
+                                     "reason": "Private review note"}).status_code == 200
+        address, message = sender.workspace[-1]
+        assert address == signup["email"] and title in message.subject
+        assert "Private review note" not in message.text + message.html
+    page = admin.post(HISTORY, json={"member_id": uid})
+    assert page.status_code == 200 and "no-store" in page.headers["cache-control"]
+    entries = page.json()["events"]
+    decisions = [e for e in entries if e["category"] == "membership"]
+    assert [e["action"] for e in decisions] == ["Reopened", "Removed", "Restored", "Suspended", "Approved"]
+    assert all(e["reason"] == "Private review note" and e["actor"] for e in decisions)
+    outcomes = [e["current"] for e in entries if e["category"] == "notification"]
+    assert outcomes == ["submitted"] * 8
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_workspace_invitation_concurrency_expiry_and_google(invite_workspace, admin_pair, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from app.api import google_auth_routes
+    from app.auth.google_identity import GoogleIdentity
+    from dataclasses import replace
+    from urllib.parse import parse_qs, urlsplit
+    admin, member, sender, signup, invite = invite_workspace
+    app, _, accounts = admin_pair
+    other = TestClient(app)
+    assert admin_flow.login(other, admin_flow.login_url, accounts[1][1]).status_code == 200
+    def send(i):
+        return (admin, other)[i].post(INVITES, json=dict(invite,password=accounts[i][1]["password"])).status_code
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(send, [0,1])) == [201,409]
+    assert len(sender.workspace) == 1
+    iid = admin.get(INVITES).json()["invitations"][0]["id"]
+    with connect_direct() as db:
+        db.execute("UPDATE auth_core.workspace_invitations SET expires_at=now() WHERE invitation_id=%s", (iid,))
+    assert member.post("/api/v1/auth/signup", json=signup).status_code == 403
+    settings = replace(app.dependency_overrides[get_settings_dep](), google_sign_in_client_id="synthetic",
+                       google_sign_in_client_secret=uuid.uuid4().hex)
+    app.dependency_overrides[get_settings_dep] = lambda: settings
+    identity = GoogleIdentity(str(uuid.uuid4()), signup["email"])
+    monkeypatch.setattr(google_auth_routes, "exchange_google_code", lambda *_: identity)
+    def google():
+        response = member.post("/api/v1/auth/google/start", json={"intent": "signup"})
+        state = parse_qs(urlsplit(response.json()["url"]).query)["state"][0]
+        return member.post("/api/v1/auth/google/callback", json={"code": "test", "state": state},
+                           follow_redirects=False).headers["location"]
+    assert google().startswith("/signup?google=")
+    assert admin.post(INVITES, json=invite).status_code == 201
+    assert google() == "/login?google=pending"
+    count = len(sender.workspace)
+    assert google() == "/login?google=pending" and len(sender.workspace) == count
+    assert [i["status"] for i in admin.get(INVITES).json()["invitations"]] == ["accepted", "expired"]
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_member_invitation_scope_issuer_and_mail_failure(invite_workspace, admin_pair, monkeypatch):
+    from app.auth.email_otp import EmailDeliveryError
+    admin, member, sender, signup, invite = invite_workspace
+    def unavailable(**kwargs):
+        raise EmailDeliveryError("Synthetic outage")
+    monkeypatch.setattr(sender, "send_workspace", unavailable)
+    issued = admin.post(INVITES, json=invite)
+    assert issued.status_code == 201 and issued.json()["delivery"] == "failed"
+    issuer = admin_pair[2][0][0]
+    foreign = uuid.uuid4()
+    with connect_direct() as db:
+        db.execute("INSERT INTO auth_core.workspace_invitations(invitation_id,tenant_id,email,issued_by) VALUES(%s,%s,%s,%s)",
+                   (foreign, uuid.uuid4(), "external@example.com", issuer))
+        db.execute("UPDATE auth_core.users SET is_active=false WHERE user_id=%s", (issuer,))
+        db.execute("UPDATE auth_core.users SET is_active=true WHERE user_id=%s", (issuer,))
+    assert member.post("/api/v1/auth/signup", json=signup).status_code == 403
+    items = admin.get(INVITES).json()["invitations"]
+    assert len(items) == 1 and items[0]["status"] == "revoked"
+    assert admin.post(f"{INVITES}/{foreign}/revoke", json={"password": invite["password"]}).status_code == 409
+
+
+HISTORY = "/api/v1/admin/access-history"
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_history_retry_once_and_recheck(invite_workspace, monkeypatch):
+    admin, member, sender, signup, invite = invite_workspace
+    assert member.post(HISTORY, json={}).status_code == 401
+    with monkeypatch.context() as patch:
+        patch.setattr(sender, "send_workspace", lambda **kwargs: "failed")
+        issued = admin.post(INVITES, json=invite).json()
+    page = admin.post(HISTORY, json={"failed_only": True})
+    assert invite["email"] not in page.text
+    event, = page.json()["events"]
+    assert event["recipient"].startswith("i***@")
+    endpoint = HISTORY + "/" + event["retry_id"] + "/retry"
+    body = {"password": invite["password"]}
+    assert admin.post(endpoint, json={"password": "wrong"}).status_code == 403
+    assert admin.post(endpoint, json=body).json() == {"delivery": "submitted"}
+    assert admin.post(endpoint, json=body).status_code == 409
+    assert len(sender.workspace) == 1
+    assert admin.post(INVITES+"/"+issued["id"]+"/revoke", json=body).status_code == 200
+    assert admin.post(endpoint, json=body).status_code == 409
+    rows = admin.post(HISTORY, json={"search": "retry"}).json()["events"]
+    assert len(rows) == 1 and rows[0]["current"] == "submitted"
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_history_page_boundary_and_tenant(invite_workspace, admin_pair):
+    admin = invite_workspace[0]
+    actor = admin_pair[2][0][0]
+    with connect_direct() as db:
+        tenant = db.execute("SELECT tenant_id FROM auth_core.users WHERE user_id=%s", (actor,)).fetchone()[0]
+        for i in range(28):
+            db.execute("""INSERT INTO auth_core.workspace_invitations(tenant_id,email,issued_by)
+                          VALUES(%s,%s,%s)""", (tenant if i < 27 else uuid.uuid4(), f"test{i}@example.com", actor))
+    filters = {"category": "invitation", "actor_id": str(actor)}
+    first = admin.post(HISTORY, json=filters).json()
+    second = admin.post(HISTORY, json=dict(filters, cursor=first["next"])).json()
+    assert len(first["events"]) == 25 and second["next"] is None
+    assert len({e["id"] for e in first["events"] + second["events"]}) == 27
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_history_admin_removal(invite_workspace, admin_pair):
+    admin = invite_workspace[0]
+    target = str(admin_pair[2][1][0])
+    assert admin.post(f"/api/v1/admin/users/{target}/remove-admin-access",
+                      json={"password": invite_workspace[-1]["password"]}).status_code == 200
+    rows = admin.post(HISTORY, json={"member_id": target}).json()["events"]
+    changes = {e["category"]: e for e in rows}
+    assert changes["role"]["previous"] == "admin"
+    assert changes["role"]["current"] == "executive_viewer"
+    assert changes["administrator"]["action"] == "Administrator access removed"
+    assert changes["administrator"]["actor_id"] == str(admin_pair[2][0][0])
+
+
+@pytest.mark.db
+@pytest.mark.runtime
+def test_history_concurrent_retry_and_obsolete_decision(invite_workspace, admin_pair, recovery_member, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    admin, _, sender, _, invite = invite_workspace
+    app, _, accounts = admin_pair
+    other = TestClient(app)
+    assert admin_flow.login(other, admin_flow.login_url, accounts[1][1]).status_code == 200
+    uid = str(recovery_member[2])
+    url = f"/api/v1/admin/users/{uid}/membership"
+    with monkeypatch.context() as patch:
+        patch.setattr(sender, "send_workspace", lambda **kwargs: "failed")
+        for revision, action in enumerate(("suspend", "restore", "suspend")):
+            response = admin.patch(url, json={"action": action, "revision": revision, "reason": "Synthetic review",
+                                              "password": invite["password"]})
+            assert response.status_code == 200
+    rows = admin.post(HISTORY, json={"member_id": uid, "failed_only": True}).json()["events"]
+    assert [e["revision"] for e in rows] == [3, 2, 1]
+
+    def retry(i, row=0):
+        path = HISTORY + "/" + rows[row]["retry_id"] + "/retry"
+        return (admin, other)[i].post(path, json={"password": accounts[i][1]["password"]}).status_code
+
+    # Same membership state, different revision. Neither stale decision should be resent.
+    assert retry(0, 2) == retry(0, 1) == 409
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(retry, (0, 1))) == [200, 409]
+    assert len(sender.workspace) == 1 and sender.workspace[0][0] == recovery_member[3]

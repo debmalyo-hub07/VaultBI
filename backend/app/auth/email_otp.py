@@ -15,7 +15,7 @@ from typing import Protocol
 
 import httpx
 
-from app.auth.email_templates import SENDER_NAME, EmailContent, blocked_signin_message, invitation_message, otp_message
+from app.auth.email_templates import SENDER_NAME, EmailContent, blocked_signin_message, invitation_message, otp_message, password_changed_message
 from app.config import CONSOLE_OTP_ENVIRONMENTS, Settings
 
 logger = logging.getLogger("fintech_bi.email_otp")
@@ -37,8 +37,15 @@ class EmailOtpSender(Protocol):
         expires_minutes: int,
         role_change: bool = False,
         admin_login: bool = False,
+        recovery: bool = False,
     ) -> str:
         """Deliver a 1-time verification code and return a provider receipt ID."""
+
+    def send_workspace(self, *, to_email: str, message: EmailContent) -> str:
+        ...
+
+    def send_password_changed(self, *, to_email: str) -> None:
+        ...
 
     def send_security_alert(self, *, to_email: str) -> None:
         """Notify the account owner when a sign-in code is locked."""
@@ -66,6 +73,7 @@ class ConsoleEmailOtpSender:
         expires_minutes: int,
         role_change: bool = False,
         admin_login: bool = False,
+        recovery: bool = False,
     ) -> str:
         masked = _mask_email(to_email)
         purpose = "DEV ROLE CHANGE OTP" if role_change else "DEV EMAIL OTP"
@@ -75,6 +83,12 @@ class ConsoleEmailOtpSender:
         else:
             raise EmailDeliveryError("Console OTP delivery requires an interactive terminal.")
         return f"console:{masked}"
+
+    def send_workspace(self, *, to_email: str, message: EmailContent) -> str:
+        return "development"
+
+    def send_password_changed(self, *, to_email: str) -> None:
+        return
 
     def send_security_alert(self, *, to_email: str) -> None:
         logger.info("Sign-in challenge locked.")
@@ -120,6 +134,7 @@ class GmailRestOtpSender:
         expires_minutes: int,
         role_change: bool = False,
         admin_login: bool = False,
+        recovery: bool = False,
     ) -> str:
         message = otp_message(
             username=username,
@@ -127,8 +142,16 @@ class GmailRestOtpSender:
             expires_minutes=expires_minutes,
             role_change=role_change,
             admin_login=admin_login,
+            recovery=recovery,
         )
         return self._send(to_email, message)
+
+    def send_workspace(self, *, to_email: str, message: EmailContent) -> str:
+        self._send(to_email, message)
+        return "submitted"
+
+    def send_password_changed(self, *, to_email: str) -> None:
+        self._send(to_email, password_changed_message())
 
     def send_security_alert(self, *, to_email: str) -> None:
         self._send(to_email, blocked_signin_message())
@@ -178,6 +201,7 @@ class BrevoRestOtpSender:
         expires_minutes: int,
         role_change: bool = False,
         admin_login: bool = False,
+        recovery: bool = False,
     ) -> str:
         message = otp_message(
             username=username,
@@ -185,8 +209,16 @@ class BrevoRestOtpSender:
             expires_minutes=expires_minutes,
             role_change=role_change,
             admin_login=admin_login,
+            recovery=recovery,
         )
         return self._send(to_email, message, username)
+
+    def send_workspace(self, *, to_email: str, message: EmailContent) -> str:
+        self._send(to_email, message)
+        return "submitted"
+
+    def send_password_changed(self, *, to_email: str) -> None:
+        self._send(to_email, password_changed_message())
 
     def send_security_alert(self, *, to_email: str) -> None:
         self._send(to_email, blocked_signin_message())

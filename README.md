@@ -78,7 +78,7 @@ Open `/admin/login/<value>` to sign in or `/admin/create/<value>` to manage invi
 
 ### Administrator verification and recovery
 
-Apply migration `013_admin_security.sql` using the existing operator migration process before starting the updated API. Confirm the health check passes. Set the frontend entry value and configure the backend's mail provider. Hosted deployments require provider credentials, a sender, secure cookies, HTTPS and distinct signing secrets. Keep the database operator login out of the web service.
+Apply migrations through `017_access_history.sql` in order using the existing operator migration process before starting the updated API. Confirm the health check passes. Set the frontend entry value and configure the backend's mail provider. Hosted deployments require provider credentials, a sender, secure cookies, HTTPS and distinct signing secrets. Keep the database operator login out of the web service.
 
 After the password is accepted, the browser must present the six-digit email code. Codes last at most five minutes and allow at most five attempts. Starting over cancels the previous code. The code is bound to the original browser. A blocked challenge triggers a security email. Email verification depends on mailbox security. Protect that mailbox independently. This flow does not provide phishing-resistant authentication.
 
@@ -146,13 +146,69 @@ Use a configured email provider for unattended inbox tests.
 The browser proxy checks write origins. Preserve the browser's Origin, Sec-Fetch-Site and public
 Host headers at the reverse proxy. Keep the backend private. Password login accepts up to ten
 attempts per normalized identifier and tenant in a rolling minute, shared across both portals.
-Successful sign-ins count too. A 429 response includes Retry-After in seconds. Each worker
-keeps up to 8,192 recent identifier digests and resets on restart. Before scaling, configure
-a shared rate limit for login, signup and verification across workers at the deployment edge.
+Successful sign-ins count too. A 429 response includes Retry-After in seconds. PostgreSQL shares these
+budgets across API workers. Signup and resend each allow five attempts per address per
+tenant in ten minutes. Add traffic limits at the deployment edge as well.
+
+## Recover a member account or change a password
+
+From **Sign in**, choose **Forgot your password or username?** or open `/recover`. An email address also works as a login identifier. For a forgotten password, enter the registered email, use the latest eight-digit recovery code and choose a different password (10 to 128 characters). The public request response is the same for eligible and unavailable accounts. A successful request response does not guarantee delivery.
+
+Only active, verified, approved workspace members with an existing password can reset it. Google-only users must sign in with Google and confirm their identity in **Profile** to set their first password. For a lost mailbox, recover it with the email provider or contact workspace support. Never accept an email address alone as proof of identity. Administrator recovery remains an operator procedure.
+
+Signed-in users with a password can open **Profile → Change password** and confirm the current password. Successful changes and resets end all sessions, invalidate pending recovery codes and revoke outstanding administrator invitations issued by or addressed to the account. Administrators must reopen the saved private address. A password change does not unlink Google, alter roles or restore membership.
+
+Recovery uses the existing email provider and OTP signing secret. Each new issued code replaces the previous one. Expiry is capped at ten minutes and attempts at five, subject to stricter OTP settings. Per ten-minute window, the API allows five requests and fifteen confirmation attempts per address and workspace, plus five signed-in change attempts per account. Add traffic limits at the edge. Exclude request bodies from logs and traces.
+
+Migration 015 records successful rotations in `auth_core.password_events`. The application sends recovery emails and change notifications as background tasks. Check delivery diagnostics if messages fail. There is no durable retry queue. Failed notification delivery does not reverse a completed password change.
+
+## Invite workspace members
+
+1. Apply migrations through 017 before starting the updated API. Configure `APP_PUBLIC_ORIGIN` as the trusted frontend origin and verify the existing transactional email provider. Keep the sender credentials on the backend.
+2. Choose a registration policy. The default `WORKSPACE_INVITE_ONLY=false` allows public signup with mandatory approval. To restrict new registrations to current invitations, set `WORKSPACE_INVITE_ONLY=true` on **every** backend worker, restart them together and check the mode shown in **Users & Access**. Review pending accounts separately. Changing the policy preserves existing verified accounts and pending reviews.
+3. Under **Users & Access → Member invitations**, enter the recipient address and your current password. A workspace invitation is distinct from an administrator invitation. No role is assigned by email. Invitations last 48 hours. Each administrator can submit ten invitation changes in ten minutes.
+4. The recipient opens the signup page and uses the invited address for email verification or Google signup. The email contains a public signup URL with no bearer credential. The backend checks the verified mailbox and workspace. An email registration started earlier can use **Verify Email OTP** and resend a code. In restricted mode a valid invitation must still exist at verification.
+5. After verification, check the member directory. Verify entitlement separately and approve the pending member. The invitation history records acceptance at verification. Approval is a separate decision. Decline a pending request with **Remove**. Reopen a removed membership through the directory.
+6. To correct an address or reissue an invitation, revoke the pending invitation and create a new one. Expired invitations can be replaced directly. Revocation in open mode does not prevent public registration. For a verified account use the membership controls instead.
+
+VaultBI requests a pending notice for the member and separate review notices for active, approved workspace administrators. Decision emails cover approval, suspension, restoration, removal and reopening. No private entry URL or audit reason is included. The pending page provides next steps without querying a member record. **Profile → Getting started with your role** explains where to begin.
+
+Invitation delivery failures leave the invitation active. Revoke it if unintended. A submitted message does not guarantee inbox delivery. Decision and review notifications run in the background. Failed workspace messages can be retried manually. Check the directory for authoritative state. Development console mode does not deliver workspace email.
+
+## Review access history
+
+Open **Users & Access > Access history** as a workspace administrator. Filter by activity type, select a name to narrow the list to an actor or member, or search usernames, masked invitation addresses, actions and states. Clear filters to return to the full timeline. Pages contain up to 25 events. Expand a membership decision for the recorded reason. Keep sensitive information out of review notes.
+
+The timeline combines membership decisions, role changes, invitations, administrator access, password changes and resets, recent administrator security events and workspace email attempts. Administrator security events follow their existing 30-day cleanup schedule. Earlier administrator removals can lack a target. Delivery history starts with migration 017. The timeline does not include OTPs, invitation links or passwords.
+
+Select **Failed emails** and confirm your password to retry a failed workspace invitation, membership decision or review notice. Check that the message is still needed. Retries recheck the current invitation or membership revision. Each failed attempt can have one direct retry. The original failure remains visible. Five retry requests per administrator are allowed in ten minutes, including unsuccessful confirmations. Submitted means provider acceptance. An unconfirmed attempt has no recorded result and cannot be retried from this screen. Check provider records before reissuing an invitation. There is no automatic retry worker.
+
+## Manage workspace membership
+
+Email OTP and Google signup verify identity. New registrations then wait for an administrator in the configured workspace. Pending users receive no workspace session. A decision email is requested after each successful change. Ask approved members to sign in again.
+
+In **Users & Access**, check the person's identity and workspace entitlement before taking action. Each change requires your current administrator password and a short reason. Keep personal information and secrets out of the reason. Refresh the directory after a conflicting decision. Administrator accounts use the separate administrator controls.
+
+| Action | Result |
+|---|---|
+| Approve | A verified pending member receives Executive Viewer access. Higher roles require separate approval. |
+| Suspend | Block access and retain the role. |
+| Restore | Allow a suspended member to sign in again with the retained role. |
+| Remove | Block access, reset the role to Executive Viewer and keep the account, linked identity and history. |
+| Reopen | Return a removed account to pending review. A separate approval is required. |
+
+Changes invalidate existing sessions, outstanding role approvals and pending invitations addressed to that member. The database records the actor, workspace, target, transition, revision, reason and time in `auth_core.membership_events`. Removal does not erase personal data.
+
+### Upgrade an existing workspace
+
+1. Back up the database and rehearse on an isolated copy. Review the existing verified accounts with the workspace owner. Migration 014 preserves their prior access, including existing administrators. Disabled accounts remain disabled. Unverified accounts start pending.
+2. Drain old workers and pause registrations. As the database operator, apply `db/migrations/014_workspace_membership.sql` after 013, then `db/migrations/015_password_recovery.sql` followed by `db/migrations/016_workspace_invitations.sql` and `db/migrations/017_access_history.sql`. Use one transaction per migration. Reapplying 014 preserves later decisions. No new environment settings are required.
+3. Deploy the matching API and frontend together. Check health, compare account and identity records, verify administrator access and confirm a fresh test signup waits for approval before reopening traffic.
+4. If validation fails, keep traffic paused. Restore the matching application and database backup together before accepting writes. Older API versions do not enforce pending or suspended access.
 
 ## Send verification email through Brevo
 
-Verify the sender in Brevo and create a restricted API key with **Transactional email → All**. Use an authenticated domain you control for a branded sender address. Brevo can replace the From address for a free mailbox sender. [Brevo permissions](https://help.brevo.com/hc/en-us/articles/40158285046930-About-API-key-permissions) · [Brevo sender requirements](https://help.brevo.com/hc/en-us/articles/14925263522578-Comply-with-Gmail-Yahoo-and-Microsoft-s-requirements-for-email-senders)
+Verify the sender in Brevo and create a restricted API key with **Transactional email â†’ All**. Use an authenticated domain you control for a branded sender address. Brevo can replace the From address for a free mailbox sender. [Brevo permissions](https://help.brevo.com/hc/en-us/articles/40158285046930-About-API-key-permissions) Â· [Brevo sender requirements](https://help.brevo.com/hc/en-us/articles/14925263522578-Comply-with-Gmail-Yahoo-and-Microsoft-s-requirements-for-email-senders)
 
 ```dotenv
 EMAIL_OTP_PROVIDER=brevo
@@ -160,12 +216,12 @@ BREVO_API_KEY=
 BREVO_SENDER_EMAIL=
 ```
 
-Store the key in the backend secret store or ignored `.env`. Restart FastAPI and send one code from **Governance & OTP → Verification email**. Check the From address in the inbox. For OTPs and invitations, use **Never store previews** in Brevo's transactional retention settings. [Brevo retention settings](https://help.brevo.com/hc/en-us/articles/4415743225746)
+Store the key in the backend secret store or ignored `.env`. Restart FastAPI and send one code from **Governance & OTP â†’ Verification email**. Check the From address in the inbox. For OTPs and invitations, use **Never store previews** in Brevo's transactional retention settings. [Brevo retention settings](https://help.brevo.com/hc/en-us/articles/4415743225746)
 
 ## Send verification email from Gmail
 
 1. In Google Cloud, enable the Gmail API and configure the OAuth consent screen. Create a **Web application** OAuth client with `https://developers.google.com/oauthplayground` as its authorized redirect URI. If the consent screen is in Testing, add the dedicated sender account as a test user. [Google Cloud OAuth setup](https://developers.google.com/workspace/guides/configure-oauth-consent)
-2. In OAuth Playground settings, select **Use your own OAuth credentials** and enter that client ID and secret. Use offline access and authorize only `https://www.googleapis.com/auth/gmail.send` while signed in as the dedicated sender. Exchange the code and keep the refresh token in your secret store. [OAuth Playground](https://developers.google.com/oauthplayground/) · [Gmail scopes](https://developers.google.com/workspace/gmail/api/auth/scopes)
+2. In OAuth Playground settings, select **Use your own OAuth credentials** and enter that client ID and secret. Use offline access and authorize only `https://www.googleapis.com/auth/gmail.send` while signed in as the dedicated sender. Exchange the code and keep the refresh token in your secret store. [OAuth Playground](https://developers.google.com/oauthplayground/) Â· [Gmail scopes](https://developers.google.com/workspace/gmail/api/auth/scopes)
 3. Set the following in the backend runtime's secret store or the ignored root `.env` for your private pilot. Use the Gmail address that authorized the grant as the sender.
 
    ```dotenv
@@ -176,7 +232,7 @@ Store the key in the backend secret store or ignored `.env`. Restart FastAPI and
    GMAIL_OAUTH_REFRESH_TOKEN=
    ```
 
-4. Restart FastAPI. In **Governance & OTP → Verification email**, confirm it shows Gmail API and send one test code to an inbox you control. Confirm the email arrived, then test signup and resend with a synthetic account and test one admin invitation. VaultBI sends codes to each intended recipient from the configured sender account.
+4. Restart FastAPI. In **Governance & OTP â†’ Verification email**, confirm it shows Gmail API and send one test code to an inbox you control. Confirm the email arrived, then test signup and resend with a synthetic account and test one admin invitation. VaultBI sends codes to each intended recipient from the configured sender account.
 
 External OAuth apps in Google's Testing status can receive refresh tokens that expire after seven days for Gmail scopes. Review Google's requirements before using this sender for ongoing delivery. Console delivery is reserved for development and test. [Google refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)
 
@@ -191,14 +247,14 @@ External OAuth apps in Google's Testing status can receive refresh tokens that e
    GOOGLE_SIGN_IN_CLIENT_SECRET=
    ```
 
-4. For an existing verified workspace account, sign in with the current password, then go to **Profile → Sign-in methods → Link Google account**. Confirm the VaultBI password and select the Google account with the same email. Signing in with Google then opens the original profile, role, and history.
-5. For a new account, use **Sign up with Google**. It starts with the Executive Viewer role. To enable password sign-in, open **Profile → Sign-in methods**, confirm the linked Google account, and select **Set password**. Without that setup, the password form returns its normal invalid-credentials response.
+4. For an existing verified workspace account, sign in with the current password, then go to **Profile â†’ Sign-in methods â†’ Link Google account**. Confirm the VaultBI password and select the Google account with the same email. Signing in with Google then opens the original profile, role, and history.
+5. For a new account, use **Sign up with Google**. Wait for membership approval, then sign in with Google as an Executive Viewer. To enable password sign-in, open **Profile â†’ Sign-in methods**, confirm the linked Google account, and select **Set password**. Without that setup, the password form returns its normal invalid-credentials response.
 
-The administrator portal uses its dedicated sign-in. The Gmail sender credentials continue to handle OTP and invitation delivery. Avoid logging query strings for `/api/proxy/auth/google/callback` in deployment access logs.
+The administrator portal uses its dedicated sign-in. The configured mail provider handles OTP and invitation delivery independently of Google sign-in. Avoid logging query strings for `/api/proxy/auth/google/callback` in deployment access logs.
 
 ## Invite an administrator
 
-Open **Admin → Users & Access → Admin Invitations**. Select a verified account or enter a new recipient email. Add an audit reason and confirm your own current password. The recipient opens a single-use `/join` link, confirms the existing account password or chooses credentials for a new account, then signs in. Reissue invitations sent before the switch to `/join`. Share the private login address separately with authorized operators for later visits.
+Open **Admin â†’ Users & Access â†’ Admin Invitations**. Select an active, approved, verified account with a password or enter a new recipient email. Add an audit reason and confirm your own current password. The recipient opens a single-use `/join` link, confirms the existing account password or chooses credentials for a new account, then signs in. Reissue invitations sent before the switch to `/join`. Share the private login address separately with authorized operators for later visits.
 
 Set `APP_PUBLIC_ORIGIN` to the frontend's external HTTPS origin, without a trailing path. In console development mode, the operator sees a private test link in the authenticated form response. Real delivery uses the configured Gmail API or Brevo sender. Keep passwords, complete database URLs, and invitation links private.
 
@@ -206,7 +262,7 @@ Set `APP_PUBLIC_ORIGIN` to the frontend's external HTTPS origin, without a trail
 
 ## Evaluate and publish Model Studio guidance
 
-Sign in as an allowlisted administrator and open **Model Studio → Coaching & Evaluation**. Choose the payment or executive aggregate reference and define the metric, date range, currency, expected output, and intended roles. Save a draft, run its evaluation, and review the role checks and expected versus actual minor-unit totals before selecting **Publish guidance**. Edits to an unpublished draft require another evaluation. To revise published guidance, copy it to a new draft and retire the earlier version when it is superseded.
+Sign in as an allowlisted administrator and open **Model Studio â†’ Coaching & Evaluation**. Choose the payment or executive aggregate reference and define the metric, date range, currency, expected output, and intended roles. Save a draft, run its evaluation, and review the role checks and expected versus actual minor-unit totals before selecting **Publish guidance**. Edits to an unpublished draft require another evaluation. To revise published guidance, copy it to a new draft and retire the earlier version when it is superseded.
 
 The evaluator uses two fixed settlement fixtures and a variation of each amount. It checks the draft SQL and role permissions locally. Published guidance can inform matching questions when the synthetic pilot provider is configured. Keep private feedback and source metadata in Studio. Under **Approved Sources**, register only references whose publisher, version, and permitted use you have reviewed. **Context Metadata** lists roles, activity counts, statuses, and timestamps.
 
@@ -227,7 +283,7 @@ GROQ_API_KEY=<your-groq-api-key>
 GROQ_SQL_MODEL=openai/gpt-oss-120b
 ```
 
-Restart FastAPI and confirm that Copilot lists the model. Sign in as an administrator and open **Model Studio → Provider Health** to verify a fixed synthetic request. To check the full path, run a known settlement question and compare its table and receipt against the synthetic data, then inspect the CSV with an export-enabled role. If Copilot shows **No model enabled**, check the tenant UUID and the backend environment. If the model appears and the provider check fails, use the failure status in Provider Health. `LLM_MODE=off` disables remote planning. The guided demo uses a bundled fixture in either mode.
+Restart FastAPI and confirm that Copilot lists the model. Sign in as an administrator and open **Model Studio â†’ Provider Health** to verify a fixed synthetic request. To check the full path, run a known settlement question and compare its table and receipt against the synthetic data, then inspect the CSV with an export-enabled role. If Copilot shows **No model enabled**, check the tenant UUID and the backend environment. If the model appears and the provider check fails, use the failure status in Provider Health. `LLM_MODE=off` disables remote planning. The guided demo uses a bundled fixture in either mode.
 
 ## Windows terminal
 

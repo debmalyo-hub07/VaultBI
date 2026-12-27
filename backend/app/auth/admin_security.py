@@ -81,6 +81,7 @@ def finish(conn, settings, challenge, code, binding, device, sender):
            FROM auth_core.admin_signins c JOIN auth_core.users u USING(user_id)
            WHERE c.challenge_id=%s AND c.binding=%s AND c.remaining>0 AND c.expires_at>clock_timestamp()
            AND u.tenant_id=%s AND u.is_active AND u.is_verified AND u.admin_allowed AND u.role='admin'
+           AND u.membership='approved'
            FOR UPDATE OF c""", (challenge, binding, settings.default_tenant_id),
     ).fetchone()
     if not row:

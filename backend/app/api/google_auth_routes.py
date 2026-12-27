@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Literal
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
@@ -15,9 +15,10 @@ from app.api.auth_routes import (
     _extract_session_id_from_cookie,
     _resolve_portal_user,
     _set_auth_cookies,
-    get_db_conn,
+    get_db_conn, get_otp_sender_dep,
     get_settings_dep,
 )
+from app.auth.workspace_invites import pending_notifications
 from app.auth.google_accounts import (
     confirm_google_link,
     google_account_status,
@@ -129,7 +130,7 @@ def google_start(
 
 @router.post("/callback")
 def google_callback(
-    body: GoogleCallback, request: Request,
+    body: GoogleCallback, request: Request, tasks: BackgroundTasks, sender=Depends(get_otp_sender_dep),
     conn: psycopg.Connection = Depends(get_db_conn), settings: Settings = Depends(get_settings_dep),
 ) -> RedirectResponse:
     fallback = "/login"
@@ -169,11 +170,19 @@ def google_callback(
             return _redirect("/login?google=failed", settings)
         _assert_no_active_portal_session(request, conn, settings)
         identity = exchange_google_code(settings, body.code, oauth["verifier"], oauth["nonce"])
-        tokens = google_user_session(conn, settings, identity, signup=intent == "signup", browser_binding=_browser_binding(request, settings))
+        tokens = google_user_session(
+            conn, settings, identity, signup=intent == "signup", browser_binding=_browser_binding(request, settings),
+            on_signup=lambda address: pending_notifications(conn, settings, sender, tasks, address),
+        )
+        if tokens is None:
+            conn.commit()
+            return _redirect("/login?google=pending", settings)
         response = _redirect("/workspace", settings)
         _set_auth_cookies(response, tokens, settings)
         return response
     except (AuthServiceError, HTTPException) as exc:
+        if fallback == "/signup" and exc.status_code == 403 and settings.workspace_invite_only:
+            return _redirect("/signup?google=invitation", settings)
         result = "account" if fallback != "/profile" and exc.status_code == 409 else "failed"
         return _redirect(f"{fallback}?google={result}", settings)
 

@@ -44,6 +44,7 @@ export function AdminInvitations({ adminUserId }: { adminUserId: string }) {
   useEffect(() => { void load(); }, [load]);
 
   const eligible = users.filter((user) => user.role !== "admin" && user.is_active && user.is_verified &&
+    (user.membership ?? "approved") === "approved" &&
     `${user.username} ${user.email}`.toLowerCase().includes(search.trim().toLowerCase()));
   const selected = eligible.find((user) => user.user_id === target);
 

@@ -115,4 +115,5 @@ test("only successful acceptance grants entry and logout clears it", async () =>
   expect(await call("auth/admin-invitation/accept", 400, "user")).toBeNull();
   expect(await call("auth/admin-invitation/accept", 200, "user")).toContain("vaultbi_entry=");
   expect(await call("auth/admin/logout", 200, "admin")).toContain("Max-Age=0");
+  expect(await call("auth/admin/profile/password", 200, "admin")).toContain("Max-Age=0");
 });
