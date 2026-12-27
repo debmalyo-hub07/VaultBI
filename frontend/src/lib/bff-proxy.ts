@@ -140,7 +140,7 @@ export async function forwardBackendRequest(
       outHeaders.set("Referrer-Policy", "no-referrer");
       if (upstream.status === 303) {
         const location = upstream.headers.get("location") ?? "";
-        if (!/^\/(workspace|profile|(?:login|signup|profile)\?google=(?:account|failed|linked))$/.test(location)) {
+        if (!/^\/(workspace|profile|signup\?google=invitation|login\?google=pending|(?:login|signup|profile)\?google=(?:account|failed|linked))$/.test(location)) {
           return requestDenied();
         }
         outHeaders.set("Location", location);
@@ -158,7 +158,7 @@ export async function forwardBackendRequest(
     const payload = await upstream.arrayBuffer();
     if (method === "POST" && upstream.ok) {
       const path = pathSegments.join("/");
-      const logout = portal === "admin" && path === "auth/admin/logout";
+      const logout = portal === "admin" && ["auth/admin/logout", "auth/admin/profile/password"].includes(path);
       const accepted = portal === "user" && path === "auth/admin-invitation/accept";
       if (accepted || logout) {
         const cookie = await entryHeader(req, logout);

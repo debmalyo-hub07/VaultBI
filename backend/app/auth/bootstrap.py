@@ -36,9 +36,9 @@ def upsert_verified_user(
         row = conn.execute(
             """
             INSERT INTO auth_core.users (
-                user_id, tenant_id, username, email, password_hash, role, is_verified, is_active, verified_at, admin_allowed
+                user_id, tenant_id, username, email, password_hash, role, is_verified, is_active, verified_at, admin_allowed, membership
             )
-            VALUES (%s, %s, %s, %s, %s, %s, true, true, now(), %s)
+            VALUES (%s, %s, %s, %s, %s, %s, true, true, now(), %s, 'approved')
             ON CONFLICT (username_lower) DO UPDATE
                 SET email = EXCLUDED.email,
                     password_hash = EXCLUDED.password_hash,
@@ -48,12 +48,13 @@ def upsert_verified_user(
                     admin_allowed = EXCLUDED.admin_allowed,
                     verified_at = COALESCE(auth_core.users.verified_at, now())
                 WHERE auth_core.users.tenant_id = EXCLUDED.tenant_id
+                  AND auth_core.users.membership = 'approved'
             RETURNING user_id
             """,
             (uid, tenant_id, username, email.lower(), pw_hash, role, role == "admin"),
         ).fetchone()
         if row is None:
-            raise ValueError("The bootstrap username belongs to a different tenant.")
+            raise ValueError("The bootstrap username belongs to a different tenant or lacks approved membership.")
         conn.execute(
             "UPDATE auth_core.refresh_sessions SET revoked_at = now() WHERE user_id = %s AND revoked_at IS NULL",
             (row[0],),

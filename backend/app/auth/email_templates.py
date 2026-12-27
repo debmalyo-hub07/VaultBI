@@ -70,8 +70,12 @@ def _message(
     return EmailContent(subject, text, html)
 
 
-def otp_message(*, username: str, otp_code: str, expires_minutes: int, role_change: bool = False, admin_login: bool = False) -> EmailContent:
-    if admin_login:
+def otp_message(*, username: str, otp_code: str, expires_minutes: int, role_change: bool = False, admin_login: bool = False, recovery: bool = False) -> EmailContent:
+    if recovery:
+        title = "Reset your VaultBI password"
+        instruction = "use this code only on the VaultBI recovery page to choose a new password."
+        guidance = "Never share this code. If you did not request a reset, ignore this email. Your password has not changed."
+    elif admin_login:
         title = "Confirm your VaultBI sign-in"
         instruction = "your password was accepted. Enter this code only in the browser where you started signing in."
         guidance = ("If this wasn't you, someone may know your password. Do not share this code. "
@@ -87,7 +91,7 @@ def otp_message(*, username: str, otp_code: str, expires_minutes: int, role_chan
 
     unit = "minute" if expires_minutes == 1 else "minutes"
     return _message(
-        subject=title if admin_login else "Confirm a VaultBI role change" if role_change else "Verify your VaultBI email address",
+        subject=title if admin_login or recovery else "Confirm a VaultBI role change" if role_change else "Verify your VaultBI email address",
         title=title,
         introduction=f"Hello {username}, {instruction}",
         action_text=otp_code,
@@ -124,4 +128,45 @@ def blocked_signin_message() -> EmailContent:
         action_html="<strong>This sign-in code can no longer be used.</strong>",
         expiry="If this was you, restart sign-in from your saved address.",
         guidance="If this was unexpected, end other sessions and contact your trusted operator for a password reset. Never share codes.",
+    )
+
+
+def password_changed_message() -> EmailContent:
+    return _message(
+        subject="VaultBI security alert - Password updated",
+        title="Your password was updated",
+        introduction="Your VaultBI password has changed. All previous sessions have ended.",
+        action_text="Sign in again from your saved VaultBI address.",
+        action_html="<strong>Sign in again from your saved VaultBI address.</strong>",
+        expiry="If you did not make this change, contact your workspace support team immediately.",
+        guidance="Secure your email account and never share verification codes.",
+    )
+
+
+def workspace_message(event: str, origin: str) -> EmailContent:
+    title, intro, action, path = {
+        "invite": ("Join your VaultBI workspace", "Use this exact email address for email or Google signup. "
+                   "If you already started, return to email verification and request a fresh code.",
+                   "Start signup", "/signup"),
+        "review": ("Membership review requested", "A verified member is waiting for a workspace decision.",
+                   "Open Users & Access from your saved private address.", ""),
+        "pending": ("Workspace approval pending", "Your request is waiting for a workspace decision.",
+                    "Review next steps", "/pending"),
+        "approved": ("Workspace access approved", "Sign in to see the reports available to your role. "
+                     "Start with Overview, then try a suggested question in Copilot.", "Sign in", "/login"),
+        "suspended": ("Workspace access suspended", "Access is paused and your previous sessions have ended.",
+                      "Contact your workspace organizer for assistance.", ""),
+        "declined": ("Workspace request declined", "Your request to join the workspace was declined.",
+                     "Contact your workspace organizer if you need a review.", ""),
+        "removed": ("Workspace access removed", "Your account has no access to this workspace.",
+                    "Contact your workspace organizer if you need a review.", ""),
+    }[event]
+    url = origin.rstrip("/") + path
+    return _message(
+        subject=title, title=title, introduction=intro,
+        action_text=f"{action} - {url}" if path else action,
+        action_html=f'<a href="{escape(url)}">{escape(action)}</a>' if path else escape(action),
+        expiry=("This invitation expires in 48 hours. Verification and workspace approval are required."
+                if event == "invite" else "Your current workspace permissions determine access."),
+        guidance="Never send passwords or verification codes by email.",
     )

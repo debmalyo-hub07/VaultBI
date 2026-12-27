@@ -9,7 +9,7 @@ import psycopg
 
 from app.auth.google_identity import GoogleIdentity
 from app.auth.security import hash_password, verify_password
-from app.auth.service import AuthenticatedUser, AuthServiceError, SessionTokens, _create_session_tokens, _row_to_user
+from app.auth.service import AuthenticatedUser, AuthServiceError, SessionTokens, check_workspace_invite, _create_session_tokens, _row_to_user
 from app.config import Settings
 
 
@@ -54,22 +54,26 @@ def link_google_identity(conn: psycopg.Connection, user: AuthenticatedUser, iden
 
 
 def google_user_session(
-    conn: psycopg.Connection, settings: Settings, identity: GoogleIdentity, *, signup: bool, browser_binding: str | None,
-) -> SessionTokens:
+    conn: psycopg.Connection, settings: Settings, identity: GoogleIdentity, *, signup: bool, browser_binding: str | None, on_signup=None,
+) -> SessionTokens | None:
     with conn.transaction():
         row = conn.execute(
-            """SELECT u.user_id, u.tenant_id, u.username, u.email, u.role, u.is_verified, u.is_active, u.admin_allowed
+            """SELECT u.user_id, u.tenant_id, u.username, u.email, u.role, u.is_verified, u.is_active, u.admin_allowed, u.membership
                FROM auth_core.google_identities g JOIN auth_core.users u USING (user_id)
                WHERE g.google_subject = %s FOR SHARE OF u""",
             (identity.subject,),
         ).fetchone()
         if row is not None:
-            user = _row_to_user(row)
+            user = _row_to_user(row[:8])
             if (
                 user.role == "admin" or user.tenant_id != settings.default_tenant_id
                 or not user.is_active or not user.is_verified
             ):
                 raise AuthServiceError(403, "This Google account cannot sign in to the workspace.")
+            if row[8] == "pending":
+                return None
+            if row[8] != "approved":
+                raise AuthServiceError(403, "Workspace access unavailable.")
         elif signup:
             user_id = uuid.uuid4()
             stem = re.sub(r"[^a-z0-9_.-]", "", identity.email.partition("@")[0])[:40] or "user"
@@ -89,7 +93,11 @@ def google_user_session(
             if linked is None:
                 raise AuthServiceError(409, "This Google account already has a profile. Try signing in.")
             conn.execute("UPDATE auth_core.users SET is_verified = true, verified_at = now() WHERE user_id = %s", (user_id,))
-            user = AuthenticatedUser(user_id, settings.default_tenant_id, username, identity.email, "executive_viewer", True, True)
+            check_workspace_invite(conn, settings, identity.email, user_id)
+            if on_signup:
+                on_signup(identity.email)
+            # Commit the verified identity without issuing credentials for a pending member.
+            return None
         else:
             raise AuthServiceError(409, "Create a workspace account or link Google from your existing profile.")
 

@@ -131,6 +131,15 @@ def _issue_otp_for_user(
     return otp_code
 
 
+def check_workspace_invite(conn, settings, email, member=None):
+    if not settings.workspace_invite_only and member is None:
+        return
+    matched = conn.execute("SELECT auth_core.match_workspace_invite(%s,%s,%s)",
+                           (settings.default_tenant_id, email, member)).fetchone()[0]
+    if settings.workspace_invite_only and not matched:
+        raise AuthServiceError(403, "Use a current workspace invitation and its exact email address.")
+
+
 def signup_user(
     conn: psycopg.Connection,
     *,
@@ -154,6 +163,7 @@ def signup_user(
 
     try:
         with conn.transaction():
+            check_workspace_invite(conn, settings, clean_email)
             conn.execute(
                 """
                 INSERT INTO auth_core.users (
@@ -203,7 +213,7 @@ def verify_email_otp(
             """
             SELECT u.user_id, u.tenant_id, u.username, u.email, u.role, u.is_verified, u.is_active
             FROM auth_core.users u
-            WHERE u.email_lower = lower(%s) AND u.tenant_id = %s AND u.is_active
+            WHERE u.email_lower = lower(%s) AND u.tenant_id = %s AND u.is_active FOR UPDATE
             """,
             (clean_email, settings.default_tenant_id),
         ).fetchone()
@@ -270,6 +280,7 @@ def verify_email_otp(
                 """,
                 (user.user_id,),
             )
+            check_workspace_invite(conn, settings, clean_email, user.user_id)
             verified_user = AuthenticatedUser(
                 user_id=user.user_id,
                 tenant_id=user.tenant_id,
@@ -312,6 +323,7 @@ def resend_email_otp(
         if is_verified:
             raise AuthServiceError(400, "Account email is already verified.")
 
+        check_workspace_invite(conn, settings, clean_email)
         latest = conn.execute(
             """
             SELECT created_at
@@ -424,7 +436,7 @@ def authenticate_user(
     with conn.transaction():
         row = conn.execute(
             """
-            SELECT user_id, tenant_id, username, email, role, is_verified, is_active, admin_allowed, password_hash
+            SELECT user_id, tenant_id, username, email, role, is_verified, is_active, admin_allowed, password_hash, membership
             FROM auth_core.users
             WHERE tenant_id = %s AND (username_lower = lower(%s) OR email_lower = lower(%s))
             LIMIT 1
@@ -447,6 +459,10 @@ def authenticate_user(
             raise AuthServiceError(403, "Account is deactivated.")
         if not user.is_verified:
             raise AuthServiceError(403, "Email verification required before login.")
+        if row[9] == "pending":
+            raise AuthServiceError(403, "Email verified. Workspace approval is pending. Sign in again after approval.")
+        if row[9] != "approved":
+            raise AuthServiceError(403, "Workspace access is unavailable. Contact your workspace organizer.")
         if expected_portal == "admin" and (user.role != "admin" or not user.admin_allowed):
             raise AuthServiceError(403, "Admin credentials required for this portal.")
         if expected_portal == "admin":
@@ -478,6 +494,7 @@ def refresh_user_session(
             JOIN auth_core.users u ON u.user_id = s.user_id
             WHERE (s.token_hmac = %s OR (s.previous_token_hmac = %s AND s.previous_token_until > now()))
               AND s.portal = %s
+              AND u.membership = 'approved'
             FOR UPDATE OF s
             """,
             (token_hmac, token_hmac, expected_portal),
@@ -586,7 +603,7 @@ def get_active_user_by_id(conn: psycopg.Connection, user_id: uuid.UUID) -> Authe
             """
             SELECT user_id, tenant_id, username, email, role, is_verified, is_active, admin_allowed, display_name
             FROM auth_core.users
-            WHERE user_id = %s
+            WHERE user_id = %s AND membership = 'approved'
             """,
             (user_id,),
         ).fetchone()
@@ -603,7 +620,8 @@ def list_users_for_admin(conn: psycopg.Connection, *, tenant_id: uuid.UUID) -> l
     with conn.transaction():
         rows = conn.execute(
             """
-            SELECT user_id, username, email, role, is_verified, is_active, created_at, verified_at
+            SELECT user_id, username, email, role, is_verified, is_active, created_at, verified_at,
+                   membership, membership_revision
             FROM auth_core.users
             WHERE tenant_id = %s
             ORDER BY created_at DESC
@@ -620,6 +638,8 @@ def list_users_for_admin(conn: psycopg.Connection, *, tenant_id: uuid.UUID) -> l
             "is_active": bool(r[5]),
             "created_at": r[6].isoformat() if r[6] else None,
             "verified_at": r[7].isoformat() if r[7] else None,
+            "membership": r[8],
+            "membership_revision": r[9],
         }
         for r in rows
     ]
@@ -632,6 +652,7 @@ def update_user_role(
     new_role: str,
     admin_user: AuthenticatedUser,
     expected_role: str | None = None,
+    expected_revision: int | None = None,
 ) -> AuthenticatedUser:
     """Promote or demote a user's RBAC role and record an immutable audit entry."""
     if new_role not in VALID_ROLES:
@@ -645,9 +666,11 @@ def update_user_role(
             SELECT user_id, tenant_id, username, email, role, is_verified, is_active
             FROM auth_core.users
             WHERE user_id = %s AND tenant_id = %s
+              AND membership = 'approved' AND is_verified AND is_active
+              AND (%s::integer IS NULL OR membership_revision = %s)
             FOR UPDATE
             """,
-            (target_user_id, admin_user.tenant_id),
+            (target_user_id, admin_user.tenant_id, expected_revision, expected_revision),
         ).fetchone()
         if row is None:
             raise AuthServiceError(404, "Target user not found in tenant.")
@@ -713,6 +736,7 @@ def get_user_dashboard_for_admin(
             SELECT user_id, tenant_id, username, email, role, is_verified, is_active, created_at
             FROM auth_core.users
             WHERE user_id = %s AND tenant_id = %s
+              AND membership = 'approved' AND is_verified AND is_active
             """,
             (target_user_id, admin_user.tenant_id),
         ).fetchone()
@@ -844,7 +868,7 @@ def get_admin_command_telemetry(
             """
             SELECT COUNT(*) AS total_users,
                    COUNT(*) FILTER (WHERE is_verified) AS verified_users,
-                   COUNT(*) FILTER (WHERE is_active) AS active_users
+                   COUNT(*) FILTER (WHERE is_active AND is_verified AND membership = 'approved') AS active_users
             FROM auth_core.users
             WHERE tenant_id = %s
             """,

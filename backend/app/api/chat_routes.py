@@ -465,6 +465,7 @@ def decide_hitl_approval(
             """
             SELECT role FROM auth_core.users
             WHERE user_id = %s AND tenant_id = %s AND is_verified AND is_active
+              AND membership = 'approved'
             FOR SHARE
             """,
             (requester_id, user.tenant_id),

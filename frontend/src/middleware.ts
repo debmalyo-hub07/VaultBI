@@ -37,6 +37,6 @@ export async function middleware(request: NextRequest) {
 
 export const config = {
   matcher: ["/", "/about", "/features", "/workflow", "/security", "/demo", "/legal/:path*", "/login", "/signup",
-    "/verify-otp", "/workspace", "/profile", "/admin/:path*", "/api/admin/:path*",
+    "/pending", "/recover", "/verify-otp", "/workspace", "/profile", "/admin/:path*", "/api/admin/:path*",
     "/api/session/restore", "/session/reconnect", "/join"],
 };

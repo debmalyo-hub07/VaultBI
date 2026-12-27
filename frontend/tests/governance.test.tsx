@@ -143,6 +143,42 @@ const other = { ...user, user_id: "b", username: "Second", email: "second@exampl
 const users = [user, other];
 const rolePath = directory + "/u/role";
 
+test("workspace approval requires confirmation and refreshes access from the server", async () => {
+  const pending = { ...user, role: "executive_viewer", membership: "pending", membership_revision: 4 };
+  reply(directory, { users: [pending] });
+  render(<TeamAccessPanel onInspectUser={jest.fn()} />);
+  await screen.findByText("Awaiting approval");
+  expect(button("Change role for Analyst")).toBeDisabled();
+  expect(button("View Dashboard")).toBeDisabled();
+  fireEvent.click(button("approve membership for Analyst"));
+  fill("Reason for the audit log", "Verified member");
+  fill("Your current password", pass);
+  const path = directory + "/u/membership";
+  reply(path, { membership: "approved" });
+  reply(directory, { users: [{ ...pending, membership: "approved", membership_revision: 5 }] });
+  fireEvent.click(button("Confirm change"));
+  await screen.findByText("Active");
+  expect(bodies(path)).toEqual([{ action: "approve", revision: 4, reason: "Verified member", password: pass }]);
+  expect(button("Change role for Analyst")).toBeEnabled();
+  expect(button("suspend membership for Analyst")).toBeEnabled();
+  expect(screen.getByRole("status")).toHaveFocus();
+});
+
+test("a stale membership decision clears the password and keeps the directory unchanged", async () => {
+  reply(directory, { users: [{ ...user, membership: "suspended", membership_revision: 1 }] });
+  render(<TeamAccessPanel />);
+  fireEvent.click(await screen.findByRole("button", { name: "restore membership for Analyst" }));
+  fill("Reason for the audit log", "Reviewed");
+  fill("Your current password", pass);
+  reply(directory + "/u/membership", { detail: "Refresh the directory" }, 409);
+  fireEvent.click(button("Confirm change"));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Refresh the directory");
+  expect(screen.getByLabelText("Your current password")).toHaveValue("");
+  fireEvent.click(button("Cancel"));
+  expect(button("restore membership for Analyst")).toHaveFocus();
+  expect(button("Change role for Analyst")).toBeDisabled();
+});
+
 async function team() {
   const loaded = jest.fn();
   reply(directory, { users });

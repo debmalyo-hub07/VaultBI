@@ -5,6 +5,8 @@ import type {
   AdminSessionState,
   AdminTelemetryPayload,
   AdminUserRecord,
+  Membership,
+  MembershipAction,
   ApprovalRecord,
   GoldenSqlRecord,
   ModelCapabilitiesPayload,
@@ -236,6 +238,7 @@ export async function logoutAdminAccount() {
 }
 
 export interface AccountProfile {
+  has_password?: boolean;
   username: string;
   email: string;
   role: AdminUserRecord["role"];
@@ -245,6 +248,22 @@ export interface AccountProfile {
 
 function profileUrl(admin: boolean) {
   return admin ? "/api/admin/auth/admin/profile" : "/api/proxy/auth/profile";
+}
+
+export function requestRecovery(email: string) {
+  return jsonFetch("/api/proxy/auth/recovery", { method: "POST", body: JSON.stringify({ email }) });
+}
+
+export function resetPassword(email: string, code: string, new_password: string) {
+  return jsonFetch("/api/proxy/auth/recovery/confirm", {
+    method: "POST", body: JSON.stringify({ email, code, new_password }),
+  });
+}
+
+export function changePassword(admin: boolean, current_password: string, new_password: string) {
+  return jsonFetch(profileUrl(admin) + "/password", {
+    method: "POST", body: JSON.stringify({ current_password, new_password }),
+  });
 }
 
 export function fetchAccountProfile(admin: boolean) {
@@ -298,6 +317,25 @@ type InvitationReceipt = { id: string; status: string; development_link?: string
 type InvitationTarget = { target_user_id: string } | { email: string; display_name?: string };
 const invitationsEndpoint = "/api/admin/admin/invitations";
 
+const memberEndpoint = "/api/admin/admin/workspace-invitations";
+export type MemberInvitations = {
+  invite_only: boolean;
+  invitations: { id: string; email: string; status: "pending" | "accepted" | "expired" | "revoked"; expires_at: string }[];
+};
+export function listMemberInvitations() {
+  return jsonFetch<MemberInvitations>(memberEndpoint, { cache: "no-store" });
+}
+export function sendMemberInvite(email: string, password: string) {
+  return jsonFetch<{ delivery: "submitted" | "failed" | "development" }>(memberEndpoint, {
+    method: "POST", body: JSON.stringify({ email, password }),
+  });
+}
+export function revokeMemberInvite(id: string, password: string) {
+  return jsonFetch(memberEndpoint + "/" + encodeURIComponent(id) + "/revoke", {
+    method: "POST", body: JSON.stringify({ password }),
+  });
+}
+
 export async function fetchAdminInvitations() {
   return (await jsonFetch<{ invitations: AdminInvitation[] }>(invitationsEndpoint)).invitations;
 }
@@ -327,6 +365,12 @@ export function fetchInvitationDetails(token: string) {
 export function acceptAdminInvitation(token: string, password: string, username?: string) {
   return jsonFetch<{ status: string }>("/api/proxy/auth/admin-invitation/accept", {
     method: "POST", body: JSON.stringify({ token, password, username }),
+  });
+}
+
+export function changeMembership(userId: string, action: MembershipAction, revision: number, password: string, reason: string) {
+  return jsonFetch<{ membership: Membership }>(`/api/admin/admin/users/${userId}/membership`, {
+    method: "PATCH", body: JSON.stringify({ action, revision, password, reason }),
   });
 }
 
@@ -502,5 +546,28 @@ export function getAdminSecurity() {
 export function revokeAdminSessions(password: string, session_id?: string) {
   return jsonFetch<{ revoked: number }>(securityPath + "/revoke", {
     method: "POST", body: JSON.stringify({ password, session_id }),
+  });
+}
+
+
+const historyEndpoint = "/api/admin/admin/access-history";
+export type AccessCursor = { at: string; key: string };
+export type AccessEvent = {
+  id: string; at: string; category: string; action: string;
+  actor_id: string | null; actor: string | null; member_id: string | null; member: string | null;
+  previous: string | null; current: string | null; reason: string | null; revision: number | null;
+  recipient: string | null; retry_id: string | null;
+};
+export function accessPage(filters: {
+  category?: string; search?: string; member_id?: string; actor_id?: string;
+  failed_only?: boolean; cursor?: AccessCursor;
+}) {
+  return jsonFetch<{ events: AccessEvent[]; next: AccessCursor | null }>(historyEndpoint, {
+    method: "POST", cache: "no-store", body: JSON.stringify(filters),
+  });
+}
+export function retryNotification(id: string, password: string) {
+  return jsonFetch<{ delivery: string }>(historyEndpoint + "/" + encodeURIComponent(id) + "/retry", {
+    method: "POST", body: JSON.stringify({ password }),
   });
 }

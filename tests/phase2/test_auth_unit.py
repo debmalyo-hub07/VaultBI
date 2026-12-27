@@ -571,3 +571,35 @@ def test_admin_mail_is_distinct_and_alert_has_no_code():
     assert "password" in message.text
     alert = blocked_signin_message()
     assert "blocked" in alert.subject and "324159" not in alert.text + alert.html
+
+
+def test_recovery_mail_is_distinct_and_password_notification_omits_codes():
+    from unittest.mock import patch
+    from app.auth.email_otp import BrevoRestOtpSender, GmailRestOtpSender
+
+    address = "member@example.test"
+    code = "01234567"
+    for sender in (BrevoRestOtpSender("", address), GmailRestOtpSender(address, "", "", "")):
+        with patch.object(type(sender), "_send") as send:
+            sender.send_otp(to_email=address, username="<Member>", otp_code=code,
+                            expires_minutes=7, recovery=True)
+            message = send.call_args.args[1]
+            assert "Reset" in message.subject and code not in message.subject
+            assert code in message.text and code in message.html and "7 minutes" in message.text
+            assert "<Member>" not in message.html
+            sender.send_password_changed(to_email=address)
+            alert = send.call_args.args[1]
+            assert "Password updated" in alert.subject
+            assert code not in alert.text + alert.html and "sessions" in alert.text
+
+
+def test_workspace_email_templates_keep_the_private_entry_and_codes_out():
+    from app.auth.email_templates import workspace_message
+    for event in ("invite", "pending", "review", "approved", "suspended", "removed"):
+        message = workspace_message(event, "https://workspace.example")
+        content = message.html + message.text
+        assert "/admin" not in content and "token=" not in content
+        if event == "invite":
+            assert "48 hours" in message.text and "https://workspace.example/signup" in message.html
+        if event == "review":
+            assert "Users & Access" in message.text and "https://workspace.example" not in content

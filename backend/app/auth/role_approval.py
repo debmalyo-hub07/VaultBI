@@ -46,7 +46,8 @@ def issue_role_approval(
         _lock_admin_session(conn, actor, session_id)
         confirm_admin_password(conn, actor, password)
         target = conn.execute(
-            "SELECT role FROM auth_core.users WHERE tenant_id = %s AND user_id = %s",
+            """SELECT role, membership_revision FROM auth_core.users WHERE tenant_id = %s AND user_id = %s
+               AND is_verified AND is_active AND membership='approved' FOR SHARE""",
             (actor.tenant_id, target_id),
         ).fetchone()
         if target is None:
@@ -56,18 +57,19 @@ def issue_role_approval(
         issued = conn.execute(
             """INSERT INTO auth_core.role_change_approvals
                    (tenant_id, actor_id, challenge_id, session_id, target_user_id, expected_role, new_role,
-                    code_hmac, expires_at)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now() + make_interval(mins => %s))
+                    code_hmac, expires_at, membership_revision)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now() + make_interval(mins => %s), %s)
                ON CONFLICT (tenant_id, actor_id) DO UPDATE SET
                    challenge_id = EXCLUDED.challenge_id, session_id = EXCLUDED.session_id,
                    target_user_id = EXCLUDED.target_user_id, expected_role = EXCLUDED.expected_role,
                    new_role = EXCLUDED.new_role, code_hmac = EXCLUDED.code_hmac,
+                   membership_revision = EXCLUDED.membership_revision,
                    issued_at = EXCLUDED.issued_at, expires_at = EXCLUDED.expires_at,
                    attempts = 0, consumed_at = NULL
                WHERE role_change_approvals.issued_at <= now() - interval '1 minute'
                RETURNING expires_at""",
             (actor.tenant_id, actor.user_id, challenge_id, session_id, target_id, expected_role, new_role,
-             _code_hmac(settings, challenge_id, code), _CODE_MINUTES),
+             _code_hmac(settings, challenge_id, code), _CODE_MINUTES, target[1]),
         ).fetchone()
         if issued is None:
             raise AuthServiceError(429, "Wait one minute after your last request before requesting another code.")
@@ -102,7 +104,7 @@ def approve_role_change(
     with actor_transaction(conn, actor.tenant_id, actor.user_id, actor.role):
         _lock_admin_session(conn, actor, session_id)
         row = conn.execute(
-            """SELECT expected_role, new_role, code_hmac FROM auth_core.role_change_approvals
+            """SELECT expected_role, new_role, code_hmac, membership_revision FROM auth_core.role_change_approvals
                WHERE tenant_id = %s AND actor_id = %s AND session_id = %s AND target_user_id = %s
                  AND challenge_id = %s AND expires_at > now() AND consumed_at IS NULL AND attempts < %s
                FOR UPDATE""",
@@ -110,10 +112,11 @@ def approve_role_change(
         ).fetchone()
         if row is None:
             raise AuthServiceError(410, "This code is unavailable or expired. Request a new code.")
-        expected_role, new_role, digest = row
+        expected_role, new_role, digest, revision = row
         if constant_time_equals(digest, _code_hmac(settings, challenge_id, code)):
             updated = update_user_role(
                 conn, target_user_id=target_id, new_role=new_role, admin_user=actor, expected_role=expected_role,
+                expected_revision=revision,
             )
             conn.execute(
                 "UPDATE auth_core.role_change_approvals SET consumed_at = now() WHERE challenge_id = %s",

@@ -3,17 +3,19 @@
 import { useCallback, useState } from "react";
 import Link from "next/link";
 import { AnimatePresence, motion } from "motion/react";
-import { LayoutDashboard, Users } from "lucide-react";
+import { AccessHistory } from "./AccessHistory";
+import { History, LayoutDashboard, Users } from "lucide-react";
 import type { AdminUserRecord } from "@/lib/types";
 import { TeamAccessPanel } from "@/components/governance/TeamAccessPanel";
 import { UserDashboardInspector } from "./UserDashboardInspector";
+import { MemberInvitationsPanel } from "./MemberInvitationsPanel";
 
 interface AdminUsersConsoleProps {
   adminUserId: string;
 }
 
 export function AdminUsersConsole({ adminUserId }: AdminUsersConsoleProps) {
-  const [view, setView] = useState<"directory" | "dashboards">("directory");
+  const [view, setView] = useState<"directory" | "dashboards" | "history">("directory");
   const [users, setUsers] = useState<AdminUserRecord[]>([]);
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
 
@@ -22,6 +24,7 @@ export function AdminUsersConsole({ adminUserId }: AdminUsersConsoleProps) {
     setView("dashboards");
   };
   const handleUsersLoaded = useCallback((list: AdminUserRecord[]) => {
+    list = list.filter(user => user.is_active && user.is_verified && (user.membership ?? "approved") === "approved");
     setUsers(list);
     setSelectedUserId((prev) => list.some((user) => user.user_id === prev) ? prev : list[0]?.user_id ?? null);
   }, []);
@@ -29,9 +32,10 @@ export function AdminUsersConsole({ adminUserId }: AdminUsersConsoleProps) {
   return (
     <div className="mx-auto max-w-6xl space-y-4 p-4 sm:p-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1">
+        <div className="inline-flex flex-wrap rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1">
           <button
             type="button"
+            aria-pressed={view === "directory"}
             onClick={() => setView("directory")}
             className={`relative inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition cursor-pointer ${
               view === "directory" ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
@@ -49,6 +53,7 @@ export function AdminUsersConsole({ adminUserId }: AdminUsersConsoleProps) {
 
           <button
             type="button"
+            aria-pressed={view === "dashboards"}
             onClick={() => setView("dashboards")}
             className={`relative inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition cursor-pointer ${
               view === "dashboards" ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
@@ -63,6 +68,10 @@ export function AdminUsersConsole({ adminUserId }: AdminUsersConsoleProps) {
             <LayoutDashboard className="relative z-10 h-3.5 w-3.5" />
             <span className="relative z-10">User-Wise BI Dashboards</span>
           </button>
+          <button type="button" onClick={() => setView("history")} aria-pressed={view === "history"}
+            className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium text-[var(--text-muted)] aria-pressed:bg-[var(--bg-card)] aria-pressed:text-[var(--text-primary)]">
+            <History className="h-3.5 w-3.5" /> Access history
+          </button>
         </div>
         <Link href="/admin/invitations"
           className="rounded-xl border border-[var(--border-strong)] px-3 py-2 text-xs text-[var(--accent-primary)]">
@@ -70,8 +79,9 @@ export function AdminUsersConsole({ adminUserId }: AdminUsersConsoleProps) {
         </Link>
       </div>
 
+      {view === "directory" && <MemberInvitationsPanel />}
       <AnimatePresence mode="wait">
-        {view === "directory" ? (
+        {view === "history" ? <AccessHistory key="history" /> : view === "directory" ? (
           <motion.div
             key="dir"
             initial={{ opacity: 0, y: 8 }}

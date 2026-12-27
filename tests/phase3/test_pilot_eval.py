@@ -326,7 +326,8 @@ async def _stress_chat(turn, pool, totals, daily, clients, rounds):
                         latencies.append(ms)
                         by_role[role].append(ms)
                         if "error" in result:
-                            errors.append("stream_error")
+                            message = result["error"].get("errorText", "")
+                            errors.append("pool_timeout" if "database is busy" in message else "stream_error")
                             return
                         tid = result["finish"]["thread_id"]
                         assert result["data-provenance"]["data"]["can_export_csv"] == (role != "executive_viewer")
@@ -361,6 +362,7 @@ async def _stress_chat(turn, pool, totals, daily, clients, rounds):
                       {r: percentiles(v)[1] for r, v in by_role.items() if v}, flush=True)
                 failed += len(errors)
                 if errors:
+                    print("STRESS failure counts", {label: errors.count(label) for label in set(errors)}, flush=True)
                     break
     assert failed == 0
 
@@ -1113,3 +1115,29 @@ def test_extended_offline_matrix(role, caplog):
               and r.getMessage().startswith("Planner SQL replaced")]
     assert any("raw_ast_allowed=False" in msg and "final=sql" in msg for msg in audits)
     assert all("SELECT" not in msg and name not in msg for msg in audits)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_drains_database_worker():
+    import asyncio
+    import threading
+    from app.agent.pipeline import _db_call
+
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def operation():
+        entered.set()
+        release.wait(3)
+        finished.set()
+
+    task = asyncio.create_task(_db_call(operation))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        task.cancel()
+        await asyncio.sleep(0.01)
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished.is_set()

@@ -67,6 +67,7 @@ class Settings:
     planner_user_rpm: int = 4
     planner_tenant_rpm: int = 8
     planner_worker_rpm: int = 10
+    workspace_invite_only: bool = False
 
     @property
     def google_sign_in_enabled(self) -> bool:
@@ -91,6 +92,9 @@ class Settings:
 def get_settings() -> Settings:
     """Build validated runtime settings from environment variables."""
     app_env = os.getenv("APP_ENV", "development").strip().lower() or "development"
+    invite_only = os.getenv("WORKSPACE_INVITE_ONLY", "false").strip().lower()
+    if invite_only not in {"true", "false"}:
+        raise ValueError("WORKSPACE_INVITE_ONLY must be true or false.")
     jwt_secret = os.getenv("JWT_SECRET_KEY", _DEV_JWT_PLACEHOLDER).strip()
     otp_secret = os.getenv("OTP_HMAC_SECRET", _DEV_OTP_PLACEHOLDER).strip()
     provider = os.getenv("EMAIL_OTP_PROVIDER", "console").strip().lower() or "console"
@@ -163,6 +167,7 @@ def get_settings() -> Settings:
         max_plan_rows=int(os.getenv("MAX_PLAN_ROWS", "25000")),
         cors_origins=cors_origins,
         app_public_origin=public_origin,
+        workspace_invite_only=invite_only == "true",
         google_sign_in_client_id=os.getenv("GOOGLE_SIGN_IN_CLIENT_ID", "").strip(),
         google_sign_in_client_secret=os.getenv("GOOGLE_SIGN_IN_CLIENT_SECRET", "").strip(),
     )

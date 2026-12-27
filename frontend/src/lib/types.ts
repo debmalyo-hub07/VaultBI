@@ -144,7 +144,12 @@ export interface ApprovalRecord {
   result_audit_id: string | null;
 }
 
+export type Membership = "pending" | "approved" | "suspended" | "removed";
+export type MembershipAction = "approve" | "suspend" | "restore" | "remove" | "reopen";
+
 export interface AdminUserRecord {
+  membership?: Membership;
+  membership_revision?: number;
   user_id: string;
   username: string;
   email: string;

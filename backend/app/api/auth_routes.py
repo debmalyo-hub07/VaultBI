@@ -10,19 +10,19 @@ import uuid
 from collections import OrderedDict, deque
 from contextlib import ExitStack
 from dataclasses import replace
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable, Literal
 
 import httpx
 import jwt
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from fastapi.concurrency import contextmanager_in_threadpool
 from psycopg_pool import PoolTimeout
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import AwareDatetime, BaseModel, EmailStr, Field
 
-from app.auth import admin_security
+from app.auth import access_history, admin_security, passwords, workspace_invites
 from app.auth.account_access import (
-    confirm_admin_password,
+    change_membership, confirm_admin_password,
     accept_admin_invitation, account_profile, admin_invitation_details, issue_admin_invitation,
     list_admin_invitations, remove_admin_access, revoke_admin_invitation,
 )
@@ -517,17 +517,19 @@ def signup_endpoint(
 
 @router.post("/auth/verify-otp")
 def verify_otp_endpoint(
-    body: VerifyOtpRequest,
+    body: VerifyOtpRequest, tasks: BackgroundTasks, sender=Depends(get_otp_sender_dep),
     conn: psycopg.Connection = Depends(get_db_conn),
     settings: Settings = Depends(get_settings_dep),
 ) -> dict[str, Any]:
     try:
-        verify_email_otp(
+        member = verify_email_otp(
             conn,
             email=_verification_email(conn, body, settings),
             otp_code=body.otp_code,
             settings=settings,
         )
+        workspace_invites.pending_notifications(conn, settings, sender, tasks, member.email)
+        conn.commit()
         return {"status": "verified"}
     except AuthServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
@@ -552,11 +554,57 @@ def resend_otp_endpoint(
         return result if body.verification_ref else {"status": "requested"}
     except AuthServiceError as exc:
         # An email alone is not evidence of account ownership.
-        if body.email and not body.verification_ref and exc.status_code in (400, 404, 429):
+        if body.email and not body.verification_ref and exc.status_code in (400, 403, 404, 429):
             return {"status": "requested"}
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     except (EmailDeliveryError, httpx.HTTPError) as exc:
         raise HTTPException(status_code=502, detail="Verification email unavailable. Try resending later.") from exc
+
+
+class RecoveryRequest(BaseModel):
+    email: EmailStr
+
+
+class RecoveryConfirmation(RecoveryRequest):
+    code: str = Field(pattern=r"^[0-9]{8}$")
+    new_password: str = Field(min_length=10, max_length=128)
+
+
+class PasswordChange(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=10, max_length=128)
+
+
+@router.post("/auth/recovery", status_code=202)
+def start_recovery(
+    body: RecoveryRequest, tasks: BackgroundTasks, conn=Depends(get_db_conn),
+    settings=Depends(get_settings_dep), sender=Depends(get_otp_sender_dep),
+):
+    passwords.request_code(conn, settings, body.email, sender, tasks)
+    return {"status": "requested"}
+
+
+@router.post("/auth/recovery/confirm")
+def complete_recovery(
+    body: RecoveryConfirmation, tasks: BackgroundTasks, conn=Depends(get_db_conn),
+    settings=Depends(get_settings_dep), sender=Depends(get_otp_sender_dep),
+):
+    passwords.reset(conn, settings, body.email, body.code, body.new_password, sender, tasks)
+    return {"status": "updated"}
+
+
+@router.post("/auth/profile/password")
+@router.post("/auth/admin/profile/password")
+def change_password(
+    body: PasswordChange, request: Request, response: Response, tasks: BackgroundTasks,
+    conn=Depends(get_db_conn), settings=Depends(get_settings_dep), sender=Depends(get_otp_sender_dep),
+):
+    portal = "admin" if request.url.path.endswith("/admin/profile/password") else "user"
+    actor = _resolve_portal_user(request, conn, settings, expected_portal=portal)
+    sid = _extract_session_id_from_cookie(request, settings, portal=portal)
+    passwords.change(conn, settings, actor, sid, body.current_password, body.new_password, sender, tasks)
+    _clear_auth_cookies(response, settings, portal=portal)
+    return {"status": "updated"}
 
 
 @router.post("/auth/login", dependencies=[Depends(limit_password_login)])
@@ -874,6 +922,58 @@ def admin_list_users(
     return {"users": list_users_for_admin(conn, tenant_id=admin_user.tenant_id)}
 
 
+class MemberInvitePassword(BaseModel):
+    password: str = Field(min_length=1, max_length=128)
+
+
+class MemberInviteRequest(MemberInvitePassword):
+    email: EmailStr
+
+
+@router.get("/admin/workspace-invitations")
+def member_invitations(actor=Depends(get_current_admin), conn=Depends(get_db_conn), settings=Depends(get_settings_dep)):
+    return workspace_invites.directory(conn, actor, settings)
+
+
+@router.post("/admin/workspace-invitations", status_code=201)
+def invite_member(body: MemberInviteRequest, actor=Depends(get_current_admin), conn=Depends(get_db_conn),
+                  settings=Depends(get_settings_dep), sender=Depends(get_otp_sender_dep)):
+    return workspace_invites.manage(conn, actor, settings, sender, **body.model_dump())
+
+
+@router.post("/admin/workspace-invitations/{invitation_id}/revoke")
+def revoke_member_invite(invitation_id: uuid.UUID, body: MemberInvitePassword, actor=Depends(get_current_admin),
+                         conn=Depends(get_db_conn), settings=Depends(get_settings_dep)):
+    return workspace_invites.manage(conn, actor, settings, None, password=body.password, revoke_id=invitation_id)
+
+
+class MembershipChange(BaseModel):
+    action: Literal["approve", "suspend", "restore", "remove", "reopen"]
+    revision: int = Field(ge=0, strict=True)
+    password: str = Field(min_length=1, max_length=128)
+    reason: str = Field(min_length=1, max_length=280)
+
+
+@router.patch("/admin/users/{user_id}/membership")
+def admin_change_membership(
+    user_id: uuid.UUID, body: MembershipChange, tasks: BackgroundTasks,
+    sender=Depends(get_otp_sender_dep), settings=Depends(get_settings_dep),
+    admin_user: AuthenticatedUser = Depends(get_current_admin),
+    conn: psycopg.Connection = Depends(get_db_conn),
+) -> dict[str, str]:
+    tenant = admin_user.tenant_id
+    with conn.transaction():
+        state, previous = change_membership(conn, admin_user, user_id, **body.model_dump())
+        address = conn.execute("SELECT email FROM auth_core.users WHERE user_id=%s AND tenant_id=%s",
+                               (user_id, tenant)).fetchone()[0]
+        kind = "declined" if state == "removed" and previous == "pending" else state
+        attempt_id = access_history.attempt(conn, tenant, kind, actor=admin_user.user_id, member=user_id,
+                                            recipient=user_id, revision=body.revision + 1)
+    conn.commit()
+    tasks.add_task(access_history.dispatch, sender, address, kind, settings.app_public_origin, tenant, attempt_id)
+    return {"membership": state}
+
+
 @router.get("/admin/users/{user_id}/dashboard")
 def admin_user_dashboard(
     user_id: uuid.UUID,
@@ -970,3 +1070,29 @@ def revoke_sessions(body: RevokeSessions, request: Request, actor: Authenticated
     admin_security.event(conn, actor.user_id, "Session revocation requested",
                          admin_security.device_label(request.headers.get("user-agent", "")))
     return {"revoked": result.rowcount}
+
+
+class HistoryCursor(BaseModel):
+    at: AwareDatetime
+    key: str = Field(min_length=1, max_length=120)
+
+
+class HistoryFilter(BaseModel):
+    category: Literal["membership", "role", "administrator", "security", "invitation", "notification"] | None = None
+    search: str = Field(default="", max_length=100)
+    member_id: uuid.UUID | None = None
+    actor_id: uuid.UUID | None = None
+    failed_only: bool = False
+    cursor: HistoryCursor | None = None
+
+
+@router.post("/admin/access-history")
+def history_page(body: HistoryFilter, response: Response, actor=Depends(get_current_admin), conn=Depends(get_db_conn)):
+    response.headers["Cache-Control"] = "no-store"
+    return access_history.history(conn, actor, body)
+
+
+@router.post("/admin/access-history/{attempt_id}/retry")
+def retry_notification(attempt_id: uuid.UUID, body: MemberInvitePassword, actor=Depends(get_current_admin),
+                       conn=Depends(get_db_conn), settings=Depends(get_settings_dep), sender=Depends(get_otp_sender_dep)):
+    return access_history.retry(conn, actor, settings, sender, attempt_id, body.password)

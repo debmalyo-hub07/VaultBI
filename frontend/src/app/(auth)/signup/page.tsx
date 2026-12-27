@@ -49,7 +49,7 @@ export default function SignupPage() {
     <AuthPortalShell
       mode="signup"
       title="Create your account"
-      subtitle="We will send a 1-time 6-digit verification code to confirm your email."
+      subtitle="Invited? Use the exact email on your invitation. Verify it with a 6-digit code or Google, then wait for workspace approval."
     >
       <form onSubmit={handleSubmit} className="space-y-4">
         <div className="space-y-1.5">

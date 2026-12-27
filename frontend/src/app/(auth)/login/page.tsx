@@ -48,7 +48,7 @@ export default function LoginPage() {
     <AuthPortalShell
       mode="login"
       title="Sign in to your workspace"
-      subtitle="Enter your account credentials to open your financial intelligence portal."
+      subtitle="New here? After verifying your account, wait for workspace approval before signing in."
     >
       <form onSubmit={handleSubmit} className="space-y-4">
         <div className="space-y-1.5">
@@ -96,6 +96,9 @@ export default function LoginPage() {
         </button>
 
         <div className="pt-1 text-center text-xs text-[var(--text-muted)]">
+          <Link href="/recover" className="mb-3 block text-[var(--accent-primary)] hover:underline">
+            Forgot your password or username?
+          </Link>
           Need to verify a pending code?{" "}
           <Link href="/verify-otp" className="text-[var(--accent-primary)] hover:underline">
             Verify Email OTP

@@ -25,7 +25,7 @@ function VerifyOtpForm({ reference }: { reference: string | null }) {
 
   useEffect(() => {
     if (!verified) return;
-    const timer = window.setTimeout(() => router.replace("/login"), 900);
+    const timer = window.setTimeout(() => router.replace("/pending"), 900);
     return () => window.clearTimeout(timer);
   }, [verified, router]);
 
@@ -47,7 +47,7 @@ function VerifyOtpForm({ reference }: { reference: string | null }) {
     setLoading(true);
     try {
       await verifyOtpCode({ ...verification, otp_code: otp });
-      setStatusMsg("Email verified. Returning to sign in…");
+      setStatusMsg("Email verified. Workspace approval is pending.");
       setVerified(true);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Verification failed.");
