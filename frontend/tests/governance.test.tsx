@@ -225,7 +225,7 @@ test("only a confirmed role update changes the directory", async () => {
   const loaded = await challenge();
   reply(rolePath, { status: "ok" });
   fireEvent.click(button("Verify and apply"));
-  await screen.findByText(/Role changed/);
+  await screen.findByText("Role changed. The user’s new workspace will load when they sign in again.");
   expect(bodies(rolePath)).toEqual([{ challenge_id: "c", code: "123456", confirmation: "APPROVE" }]);
   expect(loaded).toHaveBeenLastCalledWith([{ ...user, role: "compliance_officer" }, other]);
 });

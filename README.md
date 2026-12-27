@@ -15,7 +15,8 @@ Use Python 3.12 or 3.13, Node.js 24, and an isolated PostgreSQL 18 instance for 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e .
+python -m pip install -e '.[dev]'
+python -m pip check
 test -f .env || cp .env.example .env
 nvm install 24
 npx --yes pnpm@12.14.0 --dir frontend install --frozen-lockfile
@@ -32,6 +33,7 @@ Configure the repository-root `.env` privately before starting the servers.
 | `DEFAULT_TENANT_ID` | The workspace UUID used for seed data, sign-in, and optional planning |
 | `JWT_SECRET_KEY`, `OTP_HMAC_SECRET` | Two distinct random secrets. Generate each locally with `python -c 'import secrets; print(secrets.token_urlsafe(32))'` |
 | `APP_PUBLIC_ORIGIN` | The frontend's forwarded HTTPS origin, without a trailing path |
+| `WORKSPACE_INVITE_ONLY` | Defaults to `false` for open registration. Set `true` for a private pilot. Both modes require workspace approval. |
 | `EMAIL_OTP_PROVIDER` | `console` for development or test, `gmail_api` or `brevo` for inbox delivery |
 | `LLM_MODE`, `LLM_SYNTHETIC_TENANTS`, `GROQ_API_KEY` | Optional live planning settings described below |
 
@@ -53,7 +55,9 @@ python -m app.ingestion.verified_importer --rich-trends
 python -m app.auth.bootstrap --username pilot_admin --email pilot_admin@example.com --seed-demo
 ```
 
-Use the bootstrap prompts to set your own passwords. For an existing database, apply only its pending migrations using the direct owner connection. Confirm the target branch and database before applying them.
+Use the bootstrap prompts to set your own passwords. Reserve demo seeding for a fresh synthetic workspace. Running bootstrap again with an existing approved username can replace its email, password and role, reactivate the account and end its sessions.
+
+For an existing database, [upgrade the workspace](#upgrade-an-existing-workspace) using the direct owner connection. Confirm the target branch and database first. The migration runner executes every SQL file in filename order on each invocation. It does not track which files are pending.
 
 Run the backend and frontend from the repository root in separate Bash terminals. For the guided demo alone, start the frontend and open `/demo` on port 3000.
 
@@ -126,13 +130,7 @@ source .venv/bin/activate
 python -m pytest tests/phase1/test_sql_migrations_static.py tests/phase1/test_db_roles_and_rls.py tests/phase2/test_auth_neon_e2e.py tests/phase2/test_runtime_and_reporting.py tests/phase3 -q
 ```
 
-Migration `008` introduces admin invitations, `009` introduces published Model Studio guidance, and `010` introduces verified role changes. After the isolated checks pass, apply only the pending files, in order. The example applies `010` to a database that already has `001` through `009`. Supply the direct owner connection details without a password in `vaultbi_conn`.
-
-```bash
-psql -X -W "$vaultbi_conn" -v ON_ERROR_STOP=1 --single-transaction -f db/migrations/010_role_change_approval.sql
-```
-
-Restart the backend. Set `REFRESH_TOKEN_TTL_DAYS=30` for the pilot if its existing environment sets a shorter value. Older sessions can expire on their original schedule until renewed through user activity or a fresh sign-in.
+For a populated database, follow the [ordered upgrade procedure](#upgrade-an-existing-workspace). Apply through migration 017 before starting the matching backend. Set `REFRESH_TOKEN_TTL_DAYS=30` for the pilot if its existing environment sets a shorter value. Older sessions can expire on their original schedule until renewed through user activity or a fresh sign-in.
 
 ## Authentication deployment checks
 
@@ -203,12 +201,26 @@ Changes invalidate existing sessions, outstanding role approvals and pending inv
 
 1. Back up the database and rehearse on an isolated copy. Review the existing verified accounts with the workspace owner. Migration 014 preserves their prior access, including existing administrators. Disabled accounts remain disabled. Unverified accounts start pending.
 2. Drain old workers and pause registrations. As the database operator, apply `db/migrations/014_workspace_membership.sql` after 013, then `db/migrations/015_password_recovery.sql` followed by `db/migrations/016_workspace_invitations.sql` and `db/migrations/017_access_history.sql`. Use one transaction per migration. Reapplying 014 preserves later decisions. No new environment settings are required.
-3. Deploy the matching API and frontend together. Check health, compare account and identity records, verify administrator access and confirm a fresh test signup waits for approval before reopening traffic.
-4. If validation fails, keep traffic paused. Restore the matching application and database backup together before accepting writes. Older API versions do not enforce pending or suspended access.
+3. Deploy the matching API and frontend together with traffic paused. Verify `GET /healthz` returns HTTP 200 with `status` set to `ok` using the restricted runtime login. Compare account, session, invitation and linked identity records with the pre-upgrade snapshot.
+4. Confirm that an existing administrator can sign in and that the directory shows the intended registration policy. With a synthetic member, check that verification leads to pending approval, approval permits sign-in, and suspension ends access. Confirm the decisions appear in access history. For invitation-only mode also check that registration without an invitation is declined.
+5. Reopen traffic only after validation. If validation fails, keep traffic paused and restore the matching application and database backup together before accepting writes. A transaction rollback only undoes uncommitted work. Older API versions do not enforce pending or suspended access.
+
+For a database confirmed to be at 013, run the following from the repository root in Bash after completing the backup and pausing traffic. Set `vaultbi_conn` to the direct owner connection string without a password. Each invocation prompts for it and stops the loop on failure.
+
+```bash
+(
+  set -eu
+  for file in db/migrations/{014_workspace_membership,015_password_recovery,016_workspace_invitations,017_access_history}.sql; do
+    psql -X -W "${vaultbi_conn:?Set the direct owner connection}" -v ON_ERROR_STOP=1 --single-transaction -f "$file"
+  done
+)
+```
+
+If a step fails, check which transactions committed before resuming. Do not seed or bootstrap a populated database as part of this upgrade.
 
 ## Send verification email through Brevo
 
-Verify the sender in Brevo and create a restricted API key with **Transactional email â†’ All**. Use an authenticated domain you control for a branded sender address. Brevo can replace the From address for a free mailbox sender. [Brevo permissions](https://help.brevo.com/hc/en-us/articles/40158285046930-About-API-key-permissions) Â· [Brevo sender requirements](https://help.brevo.com/hc/en-us/articles/14925263522578-Comply-with-Gmail-Yahoo-and-Microsoft-s-requirements-for-email-senders)
+Verify the sender in Brevo and create a restricted API key with **Transactional email → All**. Use an authenticated domain you control for a branded sender address. Brevo can replace the From address for a free mailbox sender. [Brevo permissions](https://help.brevo.com/hc/en-us/articles/40158285046930-About-API-key-permissions) · [Brevo sender requirements](https://help.brevo.com/hc/en-us/articles/14925263522578-Comply-with-Gmail-Yahoo-and-Microsoft-s-requirements-for-email-senders)
 
 ```dotenv
 EMAIL_OTP_PROVIDER=brevo
@@ -216,12 +228,12 @@ BREVO_API_KEY=
 BREVO_SENDER_EMAIL=
 ```
 
-Store the key in the backend secret store or ignored `.env`. Restart FastAPI and send one code from **Governance & OTP â†’ Verification email**. Check the From address in the inbox. For OTPs and invitations, use **Never store previews** in Brevo's transactional retention settings. [Brevo retention settings](https://help.brevo.com/hc/en-us/articles/4415743225746)
+Store the key in the backend secret store or ignored `.env`. Restart FastAPI and send one code from **Governance & OTP → Verification email**. Check the From address in the inbox. For OTPs and invitations, use **Never store previews** in Brevo's transactional retention settings. [Brevo retention settings](https://help.brevo.com/hc/en-us/articles/4415743225746)
 
 ## Send verification email from Gmail
 
 1. In Google Cloud, enable the Gmail API and configure the OAuth consent screen. Create a **Web application** OAuth client with `https://developers.google.com/oauthplayground` as its authorized redirect URI. If the consent screen is in Testing, add the dedicated sender account as a test user. [Google Cloud OAuth setup](https://developers.google.com/workspace/guides/configure-oauth-consent)
-2. In OAuth Playground settings, select **Use your own OAuth credentials** and enter that client ID and secret. Use offline access and authorize only `https://www.googleapis.com/auth/gmail.send` while signed in as the dedicated sender. Exchange the code and keep the refresh token in your secret store. [OAuth Playground](https://developers.google.com/oauthplayground/) Â· [Gmail scopes](https://developers.google.com/workspace/gmail/api/auth/scopes)
+2. In OAuth Playground settings, select **Use your own OAuth credentials** and enter that client ID and secret. Use offline access and authorize only `https://www.googleapis.com/auth/gmail.send` while signed in as the dedicated sender. Exchange the code and keep the refresh token in your secret store. [OAuth Playground](https://developers.google.com/oauthplayground/) · [Gmail scopes](https://developers.google.com/workspace/gmail/api/auth/scopes)
 3. Set the following in the backend runtime's secret store or the ignored root `.env` for your private pilot. Use the Gmail address that authorized the grant as the sender.
 
    ```dotenv
@@ -232,7 +244,7 @@ Store the key in the backend secret store or ignored `.env`. Restart FastAPI and
    GMAIL_OAUTH_REFRESH_TOKEN=
    ```
 
-4. Restart FastAPI. In **Governance & OTP â†’ Verification email**, confirm it shows Gmail API and send one test code to an inbox you control. Confirm the email arrived, then test signup and resend with a synthetic account and test one admin invitation. VaultBI sends codes to each intended recipient from the configured sender account.
+4. Restart FastAPI. In **Governance & OTP → Verification email**, confirm it shows Gmail API and send one test code to an inbox you control. Confirm the email arrived, then test signup and resend with a synthetic account and test one admin invitation. VaultBI sends codes to each intended recipient from the configured sender account.
 
 External OAuth apps in Google's Testing status can receive refresh tokens that expire after seven days for Gmail scopes. Review Google's requirements before using this sender for ongoing delivery. Console delivery is reserved for development and test. [Google refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)
 
@@ -247,14 +259,14 @@ External OAuth apps in Google's Testing status can receive refresh tokens that e
    GOOGLE_SIGN_IN_CLIENT_SECRET=
    ```
 
-4. For an existing verified workspace account, sign in with the current password, then go to **Profile â†’ Sign-in methods â†’ Link Google account**. Confirm the VaultBI password and select the Google account with the same email. Signing in with Google then opens the original profile, role, and history.
-5. For a new account, use **Sign up with Google**. Wait for membership approval, then sign in with Google as an Executive Viewer. To enable password sign-in, open **Profile â†’ Sign-in methods**, confirm the linked Google account, and select **Set password**. Without that setup, the password form returns its normal invalid-credentials response.
+4. For an existing verified workspace account, sign in with the current password, then go to **Profile → Sign-in methods → Link Google account**. Confirm the VaultBI password and select the Google account with the same email. Signing in with Google then opens the original profile, role, and history.
+5. For a new account, use **Sign up with Google**. Wait for membership approval, then sign in with Google as an Executive Viewer. To enable password sign-in, open **Profile → Sign-in methods**, confirm the linked Google account, and select **Set password**. Without that setup, the password form returns its normal invalid-credentials response.
 
 The administrator portal uses its dedicated sign-in. The configured mail provider handles OTP and invitation delivery independently of Google sign-in. Avoid logging query strings for `/api/proxy/auth/google/callback` in deployment access logs.
 
 ## Invite an administrator
 
-Open **Admin â†’ Users & Access â†’ Admin Invitations**. Select an active, approved, verified account with a password or enter a new recipient email. Add an audit reason and confirm your own current password. The recipient opens a single-use `/join` link, confirms the existing account password or chooses credentials for a new account, then signs in. Reissue invitations sent before the switch to `/join`. Share the private login address separately with authorized operators for later visits.
+Open **Admin → Users & Access → Admin Invitations**. Select an active, approved, verified account with a password or enter a new recipient email. Add an audit reason and confirm your own current password. The recipient opens a single-use `/join` link, confirms the existing account password or chooses credentials for a new account, then signs in. Reissue invitations sent before the switch to `/join`. Share the private login address separately with authorized operators for later visits.
 
 Set `APP_PUBLIC_ORIGIN` to the frontend's external HTTPS origin, without a trailing path. In console development mode, the operator sees a private test link in the authenticated form response. Real delivery uses the configured Gmail API or Brevo sender. Keep passwords, complete database URLs, and invitation links private.
 
@@ -262,7 +274,7 @@ Set `APP_PUBLIC_ORIGIN` to the frontend's external HTTPS origin, without a trail
 
 ## Evaluate and publish Model Studio guidance
 
-Sign in as an allowlisted administrator and open **Model Studio â†’ Coaching & Evaluation**. Choose the payment or executive aggregate reference and define the metric, date range, currency, expected output, and intended roles. Save a draft, run its evaluation, and review the role checks and expected versus actual minor-unit totals before selecting **Publish guidance**. Edits to an unpublished draft require another evaluation. To revise published guidance, copy it to a new draft and retire the earlier version when it is superseded.
+Sign in as an allowlisted administrator and open **Model Studio → Coaching & Evaluation**. Choose the payment or executive aggregate reference and define the metric, date range, currency, expected output, and intended roles. Save a draft, run its evaluation, and review the role checks and expected versus actual minor-unit totals before selecting **Publish guidance**. Edits to an unpublished draft require another evaluation. To revise published guidance, copy it to a new draft and retire the earlier version when it is superseded.
 
 The evaluator uses two fixed settlement fixtures and a variation of each amount. It checks the draft SQL and role permissions locally. Published guidance can inform matching questions when the synthetic pilot provider is configured. Keep private feedback and source metadata in Studio. Under **Approved Sources**, register only references whose publisher, version, and permitted use you have reviewed. **Context Metadata** lists roles, activity counts, statuses, and timestamps.
 
@@ -283,7 +295,7 @@ GROQ_API_KEY=<your-groq-api-key>
 GROQ_SQL_MODEL=openai/gpt-oss-120b
 ```
 
-Restart FastAPI and confirm that Copilot lists the model. Sign in as an administrator and open **Model Studio â†’ Provider Health** to verify a fixed synthetic request. To check the full path, run a known settlement question and compare its table and receipt against the synthetic data, then inspect the CSV with an export-enabled role. If Copilot shows **No model enabled**, check the tenant UUID and the backend environment. If the model appears and the provider check fails, use the failure status in Provider Health. `LLM_MODE=off` disables remote planning. The guided demo uses a bundled fixture in either mode.
+Restart FastAPI and confirm that Copilot lists the model. Sign in as an administrator and open **Model Studio → Provider Health** to verify a fixed synthetic request. To check the full path, run a known settlement question and compare its table and receipt against the synthetic data, then inspect the CSV with an export-enabled role. If Copilot shows **No model enabled**, check the tenant UUID and the backend environment. If the model appears and the provider check fails, use the failure status in Provider Health. `LLM_MODE=off` disables remote planning. The guided demo uses a bundled fixture in either mode.
 
 ## Windows terminal
 
