@@ -645,6 +645,11 @@ def run_reference_ingestion(
     return summary
 
 
+def _require_synthetic_environment() -> None:
+    if os.getenv("APP_ENV", "development").strip().lower() not in {"development", "test", "preview", "staging"}:
+        raise RuntimeError("Synthetic ingestion is disabled in this environment.")
+
+
 def seed_synthetic_acquiring_ledger(
     conn: psycopg.Connection,
     *,
@@ -659,6 +664,7 @@ def seed_synthetic_acquiring_ledger(
     merchants/bucket) populates cleanly, plus optional test staging records to exercise quarantine.
     Re-running with identical inputs produces zero duplicate ledger postings.
     """
+    _require_synthetic_environment()
     rng = random.Random(seed)
     target_date = as_of_date or date.today()
     hmac_secret = b"synthetic-portfolio-hmac-key"
@@ -1353,6 +1359,7 @@ def run_verified_ingestion_pipeline(
     rich_trends: bool = False,
 ) -> dict[str, Any]:
     """Execute the full Phase 1 reference + synthetic double-entry quarantine ingestion."""
+    _require_synthetic_environment()
     resolved_tenant = tenant_id or uuid.UUID(
         os.getenv("DEFAULT_TENANT_ID", "11111111-1111-4111-8111-111111111111")
     )

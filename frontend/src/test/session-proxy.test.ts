@@ -1,5 +1,7 @@
 /** @jest-environment node */
 
+import { middleware } from "@/middleware";
+import { backendOrigin } from "@/lib/portal-refresh";
 import { NextRequest } from "next/server";
 import { forwardBackendRequest, streamPortalChat } from "@/lib/bff-proxy";
 import { GET as restoreSession } from "@/app/api/session/restore/route";
@@ -174,4 +176,28 @@ it("sends a genuinely expired admin session to sign-in and expires its cookies",
     expect.stringMatching(/^admin_access_token=;.*Max-Age=0/),
     expect.stringMatching(/^admin_refresh_token=;.*Max-Age=0/),
   ]);
+});
+
+it.each(["http://api.example.test", "https://me@api.example.test", "https://api.example.test/path",
+  "https://api.example.test?secret", "invalid"])("rejects unsafe backend origins %s", value => {
+  expect(() => backendOrigin(value)).toThrow(/^FASTAPI_INTERNAL_URL must be an HTTPS origin or a loopback HTTP origin\.$/);
+});
+
+it("accepts local backend and HTTPS deployment origins", () => {
+  expect(backendOrigin("http://127.0.0.1:8000/")).toBe("http://127.0.0.1:8000");
+  expect(backendOrigin("https://api.example.test")).toBe("https://api.example.test");
+});
+
+it("pins a hosted portal to its configured HTTPS host and secures the browser cookie", async () => {
+  const origin = "https://app.example.test";
+  jest.replaceProperty(process, "env", { ...process.env, APP_ENV: "production", APP_PUBLIC_ORIGIN: origin });
+  const request = (host: string, scheme: string, source = origin) => new NextRequest("http://localhost/login", {
+    method: "POST", headers: { host, "x-forwarded-proto": scheme, origin: source },
+  });
+  expect((await middleware(request("other.example.test", "https"))).status).toBe(403);
+  expect((await middleware(request("app.example.test", "http"))).status).toBe(403);
+  expect((await middleware(request("app.example.test", "https", "https://other.example.test"))).status).toBe(403);
+  const accepted = await middleware(request("app.example.test", "https"));
+  expect(accepted.status).toBe(200);
+  expect(accepted.headers.get("set-cookie")).toMatch(/; Secure/i);
 });

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import os
+import re
 import uuid
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -17,12 +19,21 @@ CONSOLE_OTP_ENVIRONMENTS = frozenset({"development", "test"})
 
 
 def _validate_origin(value: str, *, hosted: bool) -> None:
-    origin = urlsplit(value)
+    try:
+        origin = urlsplit(value)
+        port = origin.port
+    except ValueError:
+        raise ValueError("Invalid origin.") from None
     if (
         origin.scheme not in {"http", "https"} or not origin.hostname
         or origin.username is not None or origin.path or "?" in value or "#" in value
         or "\\" in value or "*" in value or any(c.isspace() for c in value)
-        or origin.port == 0 or value.endswith(":")
+        or port == 0 or value.endswith(":")
+        or (hosted and (
+            not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+", origin.hostname)
+            or origin.hostname.endswith(".localhost") or origin.hostname.split(".")[-1].isdigit()
+            or not value.isascii() or not value.isprintable()
+        ))
         or (origin.scheme == "http" and (hosted or origin.hostname not in {"localhost", "127.0.0.1"}))
     ):
         raise ValueError("Expected an HTTPS origin or localhost for development.")
@@ -74,6 +85,10 @@ class Settings:
         return bool(self.google_sign_in_client_id and self.google_sign_in_client_secret)
 
     def __post_init__(self) -> None:
+        if (min(self.statement_timeout_ms, self.max_query_rows) < 1
+                or not math.isfinite(self.max_explain_cost)
+                or min(self.max_explain_cost, self.max_plan_rows) < 0):
+            raise ValueError("Invalid query timeout, row limit or planner threshold.")
         if min(self.planner_parallelism, self.planner_user_rpm, self.planner_tenant_rpm, self.planner_worker_rpm) < 1:
             raise ValueError("Planner concurrency and request budgets must be positive.")
         if self.llm_mode not in ("off", "synthetic_pilot"):
@@ -91,7 +106,9 @@ class Settings:
 
 def get_settings() -> Settings:
     """Build validated runtime settings from environment variables."""
-    app_env = os.getenv("APP_ENV", "development").strip().lower() or "development"
+    app_env = os.getenv("APP_ENV", "development").strip().lower()
+    if app_env not in CONSOLE_OTP_ENVIRONMENTS | {"production", "preview", "staging"}:
+        raise ValueError("Invalid APP_ENV.")
     invite_only = os.getenv("WORKSPACE_INVITE_ONLY", "false").strip().lower()
     if invite_only not in {"true", "false"}:
         raise ValueError("WORKSPACE_INVITE_ONLY must be true or false.")
@@ -111,7 +128,7 @@ def get_settings() -> Settings:
             raise RuntimeError("Hosted environments require a strong 32+ char JWT_SECRET_KEY.")
         if otp_secret in placeholders or len(otp_secret) < 32 or otp_secret == jwt_secret:
             raise RuntimeError("Hosted environments require a separate 32+ char OTP_HMAC_SECRET.")
-        if urlsplit(public_origin).scheme != "https":
+        if not public_origin.startswith("https://"):
             raise RuntimeError("Hosted environments require an HTTPS APP_PUBLIC_ORIGIN.")
         required = {
             "brevo": ("BREVO_API_KEY", "BREVO_SENDER_EMAIL"),
@@ -119,6 +136,12 @@ def get_settings() -> Settings:
         }
         if provider not in required or any(not os.getenv(name, "").strip() for name in required[provider]):
             raise RuntimeError("Hosted sign-in requires a configured email provider and sender.")
+        if not cors_origins or public_origin not in cors_origins:
+            raise ValueError("CORS_ORIGINS must include APP_PUBLIC_ORIGIN.")
+        if bool(os.getenv("GOOGLE_SIGN_IN_CLIENT_ID", "").strip()) != bool(os.getenv("GOOGLE_SIGN_IN_CLIENT_SECRET", "").strip()):
+            raise ValueError("Configure both Google sign-in credentials or neither.")
+        if app_env == "production" and os.getenv("LLM_MODE", "off").strip().lower() != "off":
+            raise ValueError("Production requires LLM_MODE=off.")
     for origin in cors_origins:
         _validate_origin(origin, hosted=hosted)
 

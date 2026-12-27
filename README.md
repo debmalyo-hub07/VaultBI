@@ -135,12 +135,33 @@ For a populated database, follow the [ordered upgrade procedure](#upgrade-an-exi
 
 ## Authentication deployment checks
 
-Set `APP_ENV=production` for deployment. Staging and preview use the same hosted settings checks.
+Set `APP_ENV=production` and the same `APP_PUBLIC_ORIGIN` in the environment of both
+Next.js and FastAPI. Use `staging` or `preview` for hosted pilots. Inject the backend
+settings before starting the process. A hosted process skips the local dotenv loader.
+Keep development env files out of deployment images. Production requires `LLM_MODE=off`
+and blocks synthetic ingestion and demo account creation. Set an explicit operator email
+for first admin bootstrap. Keep a separate synthetic tenant and database for pilot work.
 Set `APP_PUBLIC_ORIGIN` to the exact HTTPS frontend origin. Remove the local `CORS_ORIGINS` example
 to use that origin by default, or supply an explicit list of trusted HTTPS origins.
 Use separate random JWT and OTP secrets of at least 32 characters each. Hosted environments
 force secure cookies. Development console OTP delivery requires an interactive terminal.
 Use a configured email provider for unattended inbox tests.
+
+Run migrations and operator commands separately. The hosted API must receive only
+`DATABASE_URL_RUNTIME` among the three database URLs. Supply a dedicated login with
+`sslmode=verify-full` and a trusted CA bundle, for example using `sslrootcert`.
+The API validates the DSN during lifespan startup. Enable ASGI lifespan handling.
+Route traffic only when `/readyz` returns 200. It checks the runtime role and required
+schema objects. A 503 indicates an unavailable database, pool or schema. `/healthz`
+is an alias. Use `/livez` for process restarts so database outages do not restart workers.
+These probes exclude database version and migration details. Check migration history
+with the operator plan command before releasing.
+
+Terminate TLS at a trusted ingress. Reject HTTP before forwarding and overwrite Host
+and X-Forwarded-Proto with the validated public host and https. Restrict direct access
+to the Next.js server. Use an HTTPS origin for a remote `FASTAPI_INTERNAL_URL`
+or HTTP on loopback. Suppress access logging for private admin paths, auth callbacks
+and invitation links at the ingress and application server.
 
 The browser proxy checks write origins. Preserve the browser's Origin, Sec-Fetch-Site and public
 Host headers at the reverse proxy. Keep the backend private. Password login accepts up to ten
