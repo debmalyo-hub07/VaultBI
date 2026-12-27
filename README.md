@@ -43,6 +43,7 @@ For a fresh database, run the migrations, grant `vaultbi_api` to the dedicated l
 
 ```bash
 source .venv/bin/activate
+python -m app.db.migrate --plan
 python -m app.db.migrate
 ```
 
@@ -57,7 +58,7 @@ python -m app.auth.bootstrap --username pilot_admin --email pilot_admin@example.
 
 Use the bootstrap prompts to set your own passwords. Reserve demo seeding for a fresh synthetic workspace. Running bootstrap again with an existing approved username can replace its email, password and role, reactivate the account and end its sessions.
 
-For an existing database, [upgrade the workspace](#upgrade-an-existing-workspace) using the direct owner connection. Confirm the target branch and database first. The migration runner executes every SQL file in filename order on each invocation. It does not track which files are pending.
+For an existing database, [upgrade the workspace](#upgrade-an-existing-workspace) using the direct owner connection. Confirm the target branch and database first. The runner checks the history and applies only pending SQL. Existing workspaces created before tracking require a one-time baseline.
 
 Run the backend and frontend from the repository root in separate Bash terminals. For the guided demo alone, start the frontend and open `/demo` on port 3000.
 
@@ -200,23 +201,60 @@ Changes invalidate existing sessions, outstanding role approvals and pending inv
 ### Upgrade an existing workspace
 
 1. Back up the database and rehearse on an isolated copy. Review the existing verified accounts with the workspace owner. Migration 014 preserves their prior access, including existing administrators. Disabled accounts remain disabled. Unverified accounts start pending.
-2. Drain old workers and pause registrations. As the database operator, apply `db/migrations/014_workspace_membership.sql` after 013, then `db/migrations/015_password_recovery.sql` followed by `db/migrations/016_workspace_invitations.sql` and `db/migrations/017_access_history.sql`. Use one transaction per migration. Reapplying 014 preserves later decisions. No new environment settings are required.
+2. Drain old workers and pause registrations. Follow the migration procedure below using the direct database owner connection. Confirm there are no pending migrations before deployment. No new environment settings are required.
 3. Deploy the matching API and frontend together with traffic paused. Verify `GET /healthz` returns HTTP 200 with `status` set to `ok` using the restricted runtime login. Compare account, session, invitation and linked identity records with the pre-upgrade snapshot.
 4. Confirm that an existing administrator can sign in and that the directory shows the intended registration policy. With a synthetic member, check that verification leads to pending approval, approval permits sign-in, and suspension ends access. Confirm the decisions appear in access history. For invitation-only mode also check that registration without an invitation is declined.
 5. Reopen traffic only after validation. If validation fails, keep traffic paused and restore the matching application and database backup together before accepting writes. A transaction rollback only undoes uncommitted work. Older API versions do not enforce pending or suspended access.
 
-For a database confirmed to be at 013, run the following from the repository root in Bash after completing the backup and pausing traffic. Set `vaultbi_conn` to the direct owner connection string without a password. Each invocation prompts for it and stops the loop on failure.
+#### Adopt an untracked workspace once
+
+Use the deployed release records and a schema comparison to confirm the last fully applied version, 013 through 017. For an older, partially upgraded or uncertain database, stop and reconcile it on an isolated copy first. The runner checks key tables, columns, functions and triggers. These checks cannot establish every historical SQL statement, privilege or data change.
+
+For example, use the following **only for a confirmed 013 database** with `DATABASE_URL_DIRECT` pointing to the intended database. Substitute the verified version in both commands. Run each command separately and stop on any error.
 
 ```bash
-(
-  set -eu
-  for file in db/migrations/{014_workspace_membership,015_password_recovery,016_workspace_invitations,017_access_history}.sql; do
-    psql -X -W "${vaultbi_conn:?Set the direct owner connection}" -v ON_ERROR_STOP=1 --single-transaction -f "$file"
-  done
-)
+python -m app.db.migrate --plan --baseline 013
+python -m app.db.migrate --baseline 013
 ```
 
-If a step fails, check which transactions committed before resuming. Do not seed or bootstrap a populated database as part of this upgrade.
+The preview writes nothing. Adoption records the verified prefix as baselined in `vaultbi_migrations.history` without executing any migration files. A 013 baseline leaves 014–017 pending in this release. A 017 baseline leaves none. Never baseline a database with existing tracking.
+
+#### Apply a tracked upgrade
+
+Review the plan, then apply and verify. Run from the repository root using the same direct operator login. Keep that credential out of the web service.
+
+```bash
+python -m app.db.migrate --plan
+python -m app.db.migrate
+python -m app.db.migrate --plan
+```
+
+The runner holds a PostgreSQL transaction advisory lock during each invocation. A competing runner fails immediately. Each application batch and its history rows commit together. If SQL fails, the batch rolls back and any earlier committed baseline remains. After an interruption, verify the plan before resuming. Do not seed or bootstrap a populated database.
+
+The history records the version, filename, SHA-256 of UTF-8 SQL with normalized line endings, recording time, database operator and baseline flag. Keep prior migrations immutable. Add sequential files such as `018_descriptive_name.sql` using transaction-compatible SQL without explicit transaction control. Never edit history to silence a checksum mismatch. Verify the selected release and restore the original files.
+
+### Rehearse backup and restore with synthetic data
+
+Use a trusted, disposable PostgreSQL 18 cluster on `127.0.0.1` with matching PostgreSQL 18 `pg_dump` and `pg_restore` on PATH. Use the test cluster's operator with permission to create databases, inspect the cluster identifier, read all rows and restore ownership. Keep application workers disconnected and pause writes, including identity sequence changes, during the rehearsal. Never use a production connection or real records.
+
+For the automated drill, set `PYTHON_DOTENV_DISABLED=1` and supply `VAULTBI_TEST_DATABASE_URL` through the process environment. Include only an explicit operator username, password, IPv4 loopback host, port and a database named `vaultbi_test` or `vaultbi_test_<suffix>`. Use the same isolated test cluster setup as the backend suite. Run `python -m pytest tests/phase1/test_recovery.py -q -rs -s`. Confirm the database cases ran. They skip when the test database or required client tools are unavailable. Tests create their own key, source and recovery databases and clean up the databases afterwards.
+
+On Linux with Docker, `bash tests/run-codespaces-rollout.sh mock` runs the full synthetic suite. It uses the disposable PostgreSQL 18 container for both client utilities, regardless of the host client version. The runner requires both migration and recovery test files and sets `VAULTBI_REQUIRE_RECOVERY=1` so missing or incompatible clients fail the rehearsal. To enforce the same client checks during a direct pytest run, set this flag and supply the isolated test database above.
+
+For manual operator use, first migrate the synthetic source and load fixtures. Set `VAULTBI_BACKUP_KEY` in the operator process to a fresh Fernet key from `cryptography.fernet.Fernet.generate_key()`. Store the key separately in a secret manager. Keep it out of commands, application settings, repository files and logs. A lost key makes the backup unusable. Use an existing private directory outside the checkout and a new filename each time.
+
+```bash
+python -m app.db.recovery backup ../private/drill.vbi
+python -m app.db.recovery verify ../private/drill.vbi
+python -m app.db.recovery restore ../private/drill.vbi
+```
+
+1. Backup uses an exported database snapshot for the seven VaultBI schemas. The encrypted file includes row fingerprints, identity sequence state and permission checks. The tool buffers the dump in memory and accepts encrypted archives up to 64 MiB. Use small datasets.
+2. Verify authenticates the encrypted archive without a database connection. Only restore archives created under your control. A PostgreSQL archive can execute SQL as the operator.
+3. Restore creates a new `vaultbi_test_restore_<random>` database on the same cluster, restricts public connections, restores in a single transaction, compares the inventory and reconciles ledger entries by currency. It never switches the application over. Record the returned name and elapsed time. Inspect the restored data as the operator, then retire the disposable cluster. Keep restored sessions, invitations and mail disconnected from live services.
+4. On failure, preserve the source, original archive and key. The tool attempts to remove only the target it just created. After an interruption check for an abandoned test database before retrying. Investigate any mismatches before considering the rehearsal successful.
+
+This exercise assumes the original cluster roles still exist. It excludes cluster configuration, role provisioning, other schemas, external files and continuous recovery between snapshots. A separate cluster-loss drill and independent backup storage are still required before production use.
 
 ## Send verification email through Brevo
 

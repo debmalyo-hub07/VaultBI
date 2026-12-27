@@ -42,7 +42,15 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
 fi
 container=$(docker run --rm -d -p 127.0.0.1::5432 \
   -e POSTGRES_DB=vaultbi_test_rollout -e POSTGRES_PASSWORD="$owner_password" postgres:18)
-trap 'docker rm -f "$container" >/dev/null' EXIT
+tools_dir=""
+cleanup() {
+  docker rm -f "$container" >/dev/null || true
+  if [[ -n $tools_dir ]]; then
+    rm -f -- "$tools_dir/pg_dump" "$tools_dir/pg_restore"
+    rmdir -- "$tools_dir"
+  fi
+}
+trap cleanup EXIT
 
 port=$(docker port "$container" 5432/tcp)
 port=${port##*:}
@@ -53,6 +61,32 @@ for ((attempt = 0; attempt < 30; attempt++)); do
   sleep 1
 done
 docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d vaultbi_test_rollout
+
+if [[ ${1:-mock} == mock ]]; then
+  # Run both utilities in the same PostgreSQL 18 container as the disposable DB.
+  # No host client install, TTY, shell interpolation of credentials or dump files.
+  for test_file in tests/phase1/test_{migration_tracking,recovery}.py; do
+    [[ -s $test_file ]] || { echo "Missing required test file: $test_file" >&2; exit 1; }
+  done
+  tools_dir=$(mktemp -d)
+  for tool in pg_dump pg_restore; do
+    {
+      printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+      printf 'container=%q\ntool=%q\nport=%q\n' "$container" "$tool" "$port"
+      cat <<'CLIENT'
+if [[ $# == 1 && $1 == --version ]]; then
+  exec docker exec "$container" "$tool" --version
+fi
+[[ $1 == --no-password && $2 == --host=127.0.0.1 && $3 == --port && $4 == "$port" ]] || exit 2
+shift 4
+exec docker exec -i -e PGPASSWORD "$container" "$tool" --no-password --host=127.0.0.1 --port 5432 "$@"
+CLIENT
+    } > "$tools_dir/$tool"
+    chmod 700 "$tools_dir/$tool"
+    "$tools_dir/$tool" --version
+  done
+  export PATH="$tools_dir:$PATH" VAULTBI_REQUIRE_RECOVERY=1
+fi
 
 export VAULTBI_TEST_DATABASE_URL="postgresql://postgres:${owner_password}@127.0.0.1:${port}/vaultbi_test_rollout"
 export VAULTBI_TEST_RUNTIME_URL="postgresql://vaultbi_runtime_test:${runtime_password}@127.0.0.1:${port}/vaultbi_test_rollout"
