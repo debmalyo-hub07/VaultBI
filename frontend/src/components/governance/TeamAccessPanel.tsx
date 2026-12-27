@@ -62,7 +62,7 @@ export function TeamAccessPanel({
     setUsers(list);
     onUsersLoaded?.(list);
     setSelectedUser(null);
-    setNotice("Role changed. The userâ€™s new workspace will load when they sign in again.");
+    setNotice("Role changed. The user’s new workspace will load when they sign in again.");
   };
 
   return (
