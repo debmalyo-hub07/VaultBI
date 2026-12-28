@@ -13,7 +13,7 @@ from typing import Any, AsyncIterator, Literal
 from anyio import CancelScope
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
-from psycopg_pool import PoolTimeout
+from psycopg_pool import PoolTimeout, TooManyRequests
 from pydantic import BaseModel, Field
 
 from app.metrics import Outcome
@@ -29,7 +29,7 @@ from app.agent.formatter import (
 from app.agent.llm_router import FreeCloudLlmRouter
 from app.agent.memory import ThreadAccessError, ThreadBusy, TurnLease, readable_context, reset_thread_context, save_chat_message
 from app.agent.overview import build_overview_payload
-from app.agent.pipeline import AgentStreamEvent, PlanningHooks, run_bi_agent_turn
+from app.agent.pipeline import AgentStreamEvent, PlanningHooks, _db_call, run_bi_agent_turn
 from app.api.auth_routes import (
     AuthenticatedUser,
     checkout_runtime,
@@ -91,22 +91,28 @@ async def reserve_chat_turn(
     lease = TurnLease(uuid.uuid4(), payload.thread_id)
     if payload.thread_id:
         try:
-            lease.acquire(conn, user)
+            await _db_call(lease.acquire, conn, user)
+        except asyncio.CancelledError:
+            # The shielded worker may have committed the claim before cancellation.
+            with CancelScope(shield=True), suppress(ActorPermissionChanged):
+                await _db_call(lease.release, conn, user)
+            raise
         except ThreadBusy as exc:
             raise HTTPException(409, "A reply is in progress. Retry after it finishes.") from exc
         except ThreadAccessError as exc:
             raise HTTPException(404, "Thread not found.") from exc
+    request.state.admitted_workspace = user.tenant_id
     request.state.turn_lease = lease
     request.state.turn_conn = conn
     try:
         yield payload
     finally:
         if lease.thread_id:
-            with CancelScope(shield=True), suppress(ActorPermissionChanged, PoolTimeout):
+            with CancelScope(shield=True), suppress(ActorPermissionChanged, PoolTimeout, TooManyRequests):
                 current = request.state.turn_conn
                 if current is None:
                     current = await checkout_runtime(request, request.state.db_scope)
-                lease.release(current, user)
+                await _db_call(lease.release, current, user)
 
 
 @router.post("/stream")
@@ -176,9 +182,11 @@ async def stream_bi_chat(
             )
             await queue.put(AgentStreamEvent("text-delta", {"delta": str(exc)}))
             await queue.put(AgentStreamEvent("finish", {"finishReason": "error"}))
-        except PoolTimeout:
-            request.scope["vaultbi.stream_outcome"] = Outcome.TIMEOUT
-            notice(Event.BUSY)
+        except (PoolTimeout, TooManyRequests) as exc:
+            request.scope["vaultbi.stream_outcome"] = (
+                Outcome.REJECTED if isinstance(exc, TooManyRequests) else Outcome.TIMEOUT
+            )
+            notice(Event.QUEUE_FULL if isinstance(exc, TooManyRequests) else Event.BUSY)
             await queue.put(AgentStreamEvent("error", {"errorText": "The database is busy. Please retry shortly."}))
         except Exception:
             notice(Event.STREAM)
@@ -188,11 +196,13 @@ async def stream_bi_chat(
                 # Release as soon as processing ends, even for a slow SSE reader.
                 lease = request.state.turn_lease
                 if scope is not None and request.state.turn_conn is not None:
-                    if lease.thread_id:
-                        with suppress(ActorPermissionChanged):
-                            lease.release(request.state.turn_conn, user)
-                        lease.thread_id = None
-                    _release()
+                    try:
+                        if lease.thread_id:
+                            with suppress(ActorPermissionChanged):
+                                await _db_call(lease.release, request.state.turn_conn, user)
+                            lease.thread_id = None
+                    finally:
+                        _release()
             finally:
                 await queue.put(None)
 

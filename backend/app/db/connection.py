@@ -23,14 +23,20 @@ class ActorPermissionChanged(Exception):
     """The authenticated account no longer has the role used for this operation."""
 
 
-def lock_current_actor(conn: psycopg.Connection, tenant_id: uuid.UUID, user_id: uuid.UUID, user_role: str) -> None:
+def _lock_and_bind_actor(conn: psycopg.Connection, tenant_id: uuid.UUID, user_id: uuid.UUID, user_role: str) -> None:
     user = conn.execute(
         """
-        SELECT 1 FROM auth_core.users
-        WHERE user_id = %s AND tenant_id = %s AND role = %s AND is_active AND is_verified
-          AND membership = 'approved'
-          AND (role <> 'admin' OR admin_allowed)
-        FOR SHARE
+        WITH actor AS MATERIALIZED (
+            SELECT tenant_id, user_id, role FROM auth_core.users
+            WHERE user_id = %s AND tenant_id = %s AND role = %s AND is_active AND is_verified
+              AND membership = 'approved'
+              AND (role <> 'admin' OR admin_allowed)
+            FOR SHARE
+        )
+        SELECT set_config('app.tenant_id', tenant_id::text, true),
+               set_config('app.user_id', user_id::text, true),
+               set_config('app.user_role', role::text, true)
+        FROM actor
         """,
         (user_id, tenant_id, user_role),
     ).fetchone()
@@ -135,20 +141,25 @@ def connect_runtime(pool: ConnectionPool | None = None, *, timeout: float | None
     if pool is not None and pool.conninfo != url:
         raise RuntimeError("Runtime database configuration changed. Restart the API.")
     with (pool.connection(timeout=timeout) if pool is not None else psycopg.connect(url, prepare_threshold=None)) as conn:
-        allowed = conn.execute(
-            """
-            SELECT NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
-                AND pg_has_role(current_user, 'vaultbi_api', 'USAGE')
-                AND NOT pg_has_role(current_user, 'ledger_owner', 'MEMBER')
-                AND NOT pg_has_role(current_user, 'bi_view_owner', 'MEMBER')
-                AND NOT has_schema_privilege(current_user, 'secure_vault', 'USAGE')
-                AND NOT has_schema_privilege(current_user, 'raw_staging', 'USAGE')
-            FROM pg_roles WHERE rolname = current_user
-            """
-        ).fetchone()
+        # A standalone read avoids BEGIN/COMMIT on every checkout. Restore
+        # transactional mode before the connection reaches any borrower.
+        conn.autocommit = True
+        try:
+            allowed = conn.execute(
+                """
+                SELECT NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
+                    AND pg_has_role(current_user, 'vaultbi_api', 'USAGE')
+                    AND NOT pg_has_role(current_user, 'ledger_owner', 'MEMBER')
+                    AND NOT pg_has_role(current_user, 'bi_view_owner', 'MEMBER')
+                    AND NOT has_schema_privilege(current_user, 'secure_vault', 'USAGE')
+                    AND NOT has_schema_privilege(current_user, 'raw_staging', 'USAGE')
+                FROM pg_roles WHERE rolname = current_user
+                """
+            ).fetchone()
+        finally:
+            conn.autocommit = False
         if not allowed or not allowed[0]:
             raise RuntimeError("The VaultBI API database login is missing its runtime role or has owner privileges.")
-        conn.commit()
         yield conn
 
 
@@ -158,8 +169,7 @@ def actor_transaction(
 ) -> Iterator[None]:
     """Scope application records to an authenticated actor for one transaction."""
     with conn.transaction():
-        lock_current_actor(conn, tenant_id, user_id, user_role)
-        set_actor_context(conn, tenant_id, user_id, user_role)
+        _lock_and_bind_actor(conn, tenant_id, user_id, user_role)
         yield
 
 

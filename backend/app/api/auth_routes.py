@@ -79,7 +79,7 @@ async def _checkout_runtime(request: Request, scope: ExitStack, validate) -> psy
     deadline = loop.time() + pool.timeout
     try:
         async with asyncio.timeout_at(deadline):
-            await slots.acquire()
+            await slots.acquire(getattr(request.state, "admitted_workspace", None))
     except TimeoutError as exc:
         raise PoolTimeout("Runtime checkout timed out") from exc
 

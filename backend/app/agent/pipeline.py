@@ -616,7 +616,11 @@ async def run_bi_agent_turn(
         artifact_json={"provenance": provenance_payload, "visualization": viz_payload},
         audit_id=audit_id,
         active_artifact_update=next_artifact,
+        finish_lease=lease,
     )
+    if context_written and lease is not None:
+        # The transaction has committed. Failed or cancelled writes retain fallback cleanup.
+        lease.thread_id = None
 
     yield AgentStreamEvent(
         "data-safety-gate",

@@ -37,7 +37,7 @@ Configure the repository-root `.env` privately before starting the servers.
 | `EMAIL_OTP_PROVIDER` | `console` for development or test, `gmail_api` or `brevo` for inbox delivery |
 | `LLM_MODE`, `LLM_SYNTHETIC_TENANTS`, `GROQ_API_KEY` | Optional live planning settings described below |
 
-Each API worker opens runtime connections on demand and keeps up to eight in its pool. Allow for that total across workers plus separate health and maintenance connections. A request waiting more than five seconds for a connection receives HTTP 503. Once streaming starts, a checkout timeout produces a retryable stream error. Chat releases its connection during model planning and rechecks the session and role on checkout before using the result. Use a runtime endpoint that supports PostgreSQL `DISCARD ALL` to reset the session between requests. Restart workers after changing the runtime URL or enabling the live planner.
+Each API worker opens runtime connections on demand and keeps up to eight in its pool. Allow for that total across workers plus separate health and maintenance connections. The application queue accepts new requests until 128 are waiting, with up to eight additional places for authenticated turns returning from planning or cleanup. When both classes are waiting, the scheduler alternates between new arrivals (first in, first out) and returning requests (round-robin by workspace). Either class can use all available slots when alone. Workspace identity comes from the authenticated actor. An admission rejection or five-second checkout timeout before streaming returns HTTP 503 with a one-second retry hint. Once streaming starts, a checkout rejection or timeout produces a retryable stream error. Chat releases its connection during model planning and rechecks the session and role on checkout before using the result. Use a runtime endpoint that supports PostgreSQL `DISCARD ALL` to reset the session between requests. Restart workers after changing the runtime URL or enabling the live planner.
 
 For a fresh database, run the migrations, grant `vaultbi_api` to the dedicated login you provisioned, then seed the workspace and its accounts. In the grant example, use the name of your actual API login.
 
@@ -122,7 +122,20 @@ The **Synthetic checks** GitHub Actions workflow runs the same backend suite and
 
 Apply migration `012_chat_turn_lease.sql` before starting updated workers. Workers sharing the database reserve each conversation with an expiring token. A concurrent follow-up or reset receives HTTP 409. Retry once the current reply finishes. A crashed worker's reservation expires after three minutes. Every return from pooled model planning checks ownership before using the result.
 
-For optional local stress coverage, set `VAULTBI_STRESS_ROUNDS=3` and run `python -m pytest tests/phase3/test_pilot_eval.py -k concurrent -s` with the isolated test database settings below. Each round runs 25, 50 and 100 concurrent totals followed by equally sized chart batches with a mocked planner. Latencies measure batch submission to complete in-process response in milliseconds (median, P95, P99).
+For optional local stress coverage, set `VAULTBI_STRESS_ROUNDS=3` and run `python -m pytest tests/phase3/test_pilot_eval.py -k concurrent -s` with the isolated test database settings below. Each round runs 25, 50 and 100 concurrent totals followed by equally sized chart batches with a mocked planner. The `STRESS` line measures batch submission through the complete in-process response in milliseconds (median, P95, P99). Use a quiet machine and keep the database, worker count and Python version consistent across comparisons.
+
+For a controlled pool comparison set VAULTBI_TEST_POOL_SIZE to 4, 8 (default) or 12. This changes only the isolated test. Initial and resume times separate first checkout from post-planning revalidation. Their hold times end when the checkout scope starts releasing the connection. Set VAULTBI_TEST_RETENTION=1 alongside stress rounds to add four 24-to-1 mixed-workspace bursts with Python allocation tracing. These extra bursts are excluded from the capacity timings.
+
+Set `VAULTBI_TEST_SOAK=1` on the isolated concurrent test for a separate closed-loop comparison. One and then two spawned processes each serve a combined 24 clients across two synthetic workspaces. Each client runs 20 pairs of totals and follow-ups with the mocked planner. Each active process has its own default eight-connection pool. Allow additional headroom for the parent test fixture. The `SOAK` rows report requests per second, P50/P95/P99 in milliseconds and per-process resident memory in KiB before traffic, at each quarter and after two idle seconds and garbage collection (Windows and Linux). These short runs exclude process startup and bypass live planner quotas. Leave the flag unset for ordinary regression tests.
+
+For longer comparisons set `VAULTBI_TEST_SOAK=extended` instead and leave `VAULTBI_STRESS_ROUNDS` unset to isolate this test. Each of the 24 clients runs 100 pairs, giving 4,800 requests per configuration. The active workers share a fixed budget of eight slots (one pool of eight, then two pools of four). The parent fixture still has a separate pool. The output adds `slots_per_worker` and `quarter_p95` in milliseconds, grouped by completion order within each worker. Use the default 15-minute synthetic session lifetime. This option only resizes pools in the spawned test processes.
+
+The opt-in test also prints `CAPACITY` summaries. Each value is [sample count, median, P95, P99] using nearest ranks. Repeated operations are summed per request. Times are milliseconds except for `checkouts` (count) and `wait_percent` (share of the individual turn spent waiting for checkout slots). Each summary holds at most 100 turns. Workspace labels A and B are synthetic.
+
+- First and warm bursts use four roles with a 50 ms simulated provider delay and the worker's actual planner limits. Use default pilot limits for these tests. First means first chat after login on a freshly started worker.
+- The larger stress bursts bypass planner admission to isolate application and database contention. They cannot establish live provider capacity.
+- `start_delay` measures time from batch submission to task start. `complete` and workspace times start at the individual task. Checkout includes slot waits. SQL execution includes executor scheduling. Formatting covers metric, chart, explanation and snapshot construction. Percentiles from different stages cannot be added.
+- Compare event-loop lag and free connections alongside latency. The post-collection block count measures Python allocations and does not establish process memory usage.
 
 To run selected tests against an existing synthetic test database, use a database named `vaultbi_test` or `vaultbi_test_<suffix>`. Set `VAULTBI_TEST_DATABASE_URL` and `VAULTBI_TEST_RUNTIME_URL` for its direct and restricted runtime connections, then run:
 
@@ -186,7 +199,7 @@ For support, share the ID and approximate UTC time. Never copy a private link,
 request body, authorization header or cookie into an incident report.
 
 A completed HTTP response only describes transport. Check correlated
-`chat.stream_failed`, `database.pool_timeout` and delivery events before
+`chat.stream_failed`, `database.pool_timeout`, `database.queue_full` and delivery events before
 concluding that a streamed analysis or notification succeeded. An interrupted
 stream may already have sent a 200 status. The application keeps its existing
 business audit records separate.

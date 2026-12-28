@@ -11,7 +11,7 @@ from enum import StrEnum
 from threading import Lock
 
 import httpx
-from psycopg_pool import PoolTimeout
+from psycopg_pool import PoolTimeout, TooManyRequests
 
 
 class Service(StrEnum):
@@ -124,7 +124,7 @@ class Metrics:
         with self._lock:
             self._series[service].observe(outcome, duration_ms)
 
-    def snapshot(self, pool=None):
+    def snapshot(self, pool=None, *, queued=0):
         with self._lock:
             now = time.monotonic()
             samples = {key: s.copy() for key, s in self._series.items()}
@@ -149,7 +149,7 @@ class Metrics:
                     result["pool"] = {
                         "capacity": capacity, "size": size, "available": free,
                         "unavailable": busy, "utilization": round(busy / capacity, 4),
-                        "waiting": waiting,
+                        "waiting": waiting + queued,
                     }
             except Exception:
                 # Return the other series without leaking driver exception details.
@@ -197,6 +197,9 @@ def measure(service: Service, *, deadline=None):
         if exc.status is not None:
             result.http_status(exc.status)
             outcome = result.outcome if result.outcome != Outcome.SUCCESS else Outcome.FAILURE
+        raise
+    except TooManyRequests:
+        outcome = Outcome.REJECTED
         raise
     except (TimeoutError, httpx.TimeoutException, PoolTimeout):
         outcome = Outcome.TIMEOUT

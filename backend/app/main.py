@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 from contextlib import AsyncExitStack, asynccontextmanager
 
@@ -12,7 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from psycopg_pool import PoolTimeout
+from psycopg_pool import PoolTimeout, TooManyRequests
 
 from app.agent.llm_router import PlannerBudget
 from app.api.admin_studio_routes import router as admin_studio_router
@@ -23,6 +22,7 @@ from app.auth.service import AuthServiceError
 from app.metrics import Metrics
 from app.operations import Event, RequestLog, notice, private_logging
 from app.config import CONSOLE_OTP_ENVIRONMENTS, get_settings
+from app.db.admission import CheckoutSlots
 from app.db.connection import ActorPermissionChanged, connect_runtime, runtime_pool, validate_runtime_url
 
 
@@ -38,7 +38,7 @@ async def _lifespan(app: FastAPI):
             validate_runtime_url(url, production=settings.app_env == "production")
         if url:
             state["runtime_pool"] = stack.enter_context(runtime_pool(url))
-            state["checkout_slots"] = asyncio.Semaphore(state["runtime_pool"].max_size)
+            state["checkout_slots"] = CheckoutSlots(state["runtime_pool"].max_size)
         state["planner_budget"] = PlannerBudget(settings)
         if settings.llm_mode == "synthetic_pilot" and settings.groq_api_key:
             state["planner_client"] = await stack.enter_async_context(httpx.AsyncClient())
@@ -71,10 +71,12 @@ def create_app() -> FastAPI:
     app.include_router(chat_router)
     app.include_router(admin_studio_router)
 
+    @app.exception_handler(TooManyRequests)
     @app.exception_handler(PoolTimeout)
-    async def runtime_busy(request: Request, error: PoolTimeout) -> JSONResponse:
-        notice(Event.BUSY)
-        return JSONResponse(status_code=503, content={"detail": "The database is busy. Please retry shortly."})
+    async def runtime_busy(request: Request, error: PoolTimeout | TooManyRequests) -> JSONResponse:
+        notice(Event.QUEUE_FULL if isinstance(error, TooManyRequests) else Event.BUSY)
+        return JSONResponse(status_code=503, headers={"Retry-After": "1"},
+                            content={"detail": "The database is busy. Please retry shortly."})
 
     @app.exception_handler(ActorPermissionChanged)
     def actor_access_changed(_request: Request, error: ActorPermissionChanged) -> JSONResponse:
