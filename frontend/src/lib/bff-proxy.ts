@@ -47,6 +47,11 @@ function permittedOrigin(req: NextRequest): boolean {
   return site === "same-origin" && !!host && origin === `https://${host}`;
 }
 
+function copyRequestId(upstream: Response, headers: Headers) {
+  const id = upstream.headers.get("x-request-id");
+  if (id && /^[0-9a-f]{32}$/.test(id)) headers.set("X-Request-ID", id);
+}
+
 function requestDenied(): Response {
   return Response.json({ detail: "Request is outside this portal." }, {
     status: 403, headers: { "Cache-Control": "private, no-store" },
@@ -124,6 +129,7 @@ export async function forwardBackendRequest(
     );
 
     const outHeaders = new Headers();
+    copyRequestId(upstream, outHeaders);
     const passthroughKeys = [
       "content-type",
       "content-disposition",
@@ -194,6 +200,7 @@ export async function streamPortalChat(
     );
 
     const headers = new Headers({ "Cache-Control": "private, no-store, no-transform" });
+    copyRequestId(upstream, headers);
     for (const cookie of rotatedCookies) headers.append("Set-Cookie", cookie);
     if (!upstream.ok || !upstream.body) {
       const errText = await upstream.text();

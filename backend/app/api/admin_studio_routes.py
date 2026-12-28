@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
 from app.agent.catalog import _VIEW_DOCS
@@ -28,6 +28,15 @@ from app.security.pglast_gate import validate_and_normalize_sql
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin-command-studio"])
 router.include_router(studio_coaching_router)
+
+@router.get("/operations/metrics")
+def operational_metrics(request: Request, response: Response, admin: AuthenticatedUser = Depends(get_current_admin)):
+    """Worker aggregates only. Restrict infrastructure visibility to the configured workspace."""
+    if admin.tenant_id != request.app.state.settings.default_tenant_id:
+        raise HTTPException(403, "Administrator access required.")
+    response.headers["Cache-Control"] = "private, no-store"
+    return request.app.state.metrics.snapshot(getattr(request.state, "runtime_pool", None))
+
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,98}[a-z0-9]$")
 

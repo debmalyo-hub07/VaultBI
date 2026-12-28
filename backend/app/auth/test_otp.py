@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import sys
 
+import httpx
+
 from app.auth.email_otp import EmailDeliveryError, get_email_otp_sender
 from app.auth.security import generate_numeric_otp
 from app.config import get_settings
@@ -19,19 +21,19 @@ def main(argv: list[str] | None = None) -> int:
     settings = get_settings()
     sender = get_email_otp_sender(settings)
     code = generate_numeric_otp(6)
-    print(f"Testing OTP delivery via provider={settings.email_otp_provider!r} to={args.to!r}...")
+    print("Testing OTP delivery...")
     try:
-        receipt = sender.send_otp(
+        sender.send_otp(
             to_email=args.to.strip(),
             username=args.username.strip(),
             otp_code=code,
             expires_minutes=settings.otp_ttl_minutes,
         )
-    except EmailDeliveryError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+    except (EmailDeliveryError, httpx.HTTPError):
+        print("OTP delivery failed.", file=sys.stderr)
         return 1
 
-    print(f"SUCCESS: receipt={receipt}")
+    print("OTP delivery accepted.")
     return 0
 
 

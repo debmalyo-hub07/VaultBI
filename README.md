@@ -170,6 +170,76 @@ Successful sign-ins count too. A 429 response includes Retry-After in seconds. P
 budgets across API workers. Signup and resend each allow five attempts per address per
 tenant in ten minutes. Add traffic limits at the deployment edge as well.
 
+## Operational logging and incident triage
+
+FastAPI emits one JSON line to stderr per HTTP request, including streamed responses.
+Use the response header `X-Request-ID` to locate related events in the same process.
+The API creates a new random ID for every request and ignores caller-provided IDs.
+The frontend API proxies relay the final backend response ID, including errors.
+A retry receives a new ID. Requests rejected before the API may have no ID.
+
+Request records contain UTC time, level, event, request ID, category, method,
+HTTP status, outcome and elapsed milliseconds. Category comes from the registered
+route group. No raw URLs, path parameters, IP addresses, user identities, headers,
+bodies, SQL, OTPs, provider messages or exception text belong in these records.
+For support, share the ID and approximate UTC time. Never copy a private link,
+request body, authorization header or cookie into an incident report.
+
+A completed HTTP response only describes transport. Check correlated
+`chat.stream_failed`, `database.pool_timeout` and delivery events before
+concluding that a streamed analysis or notification succeeded. An interrupted
+stream may already have sent a 200 status. The application keeps its existing
+business audit records separate.
+
+Enable ASGI lifespan and disable raw server access logs with `--no-access-log`
+when launching Uvicorn. During lifespan, the app suppresses duplicate Uvicorn
+access and HTTP client logs and reduces pool warnings to fixed event names.
+Keep debug and trace output disabled. Configure ingress and hosting logs separately.
+Limit log access and retention in the log collector. No external collector is required.
+
+### Worker performance metrics
+
+A signed-in administrator of the configured default workspace can read
+`GET /api/v1/admin/operations/metrics` through the private admin proxy
+(`GET /api/admin/admin/operations/metrics`). This endpoint is for operators with
+permission to see worker-wide aggregates across all served workspaces.
+Responses are private and uncached. The endpoint uses the regular database-backed
+session check, so it may be inaccessible during a database outage. Use the
+independent liveness and readiness probes for outage detection.
+
+Open **Admin > Diagnostics** at /admin/diagnostics. Refresh manually or
+choose 15, 30 or 60 seconds. Hidden tabs pause polling. Each refresh can
+reach a different worker and contributes to traffic. The dashboard flags
+pool waiters, at least 90% pool usage, and the latest unsuccessful
+(non-cancelled) outcome within five minutes. P95 advisories require 20
+samples and use local pilot thresholds of 2 seconds for API requests,
+250 ms for checkout and 5 seconds for providers. These are review prompts,
+not service guarantees. The latency window can include older observations.
+
+Each API worker keeps five fixed series in memory. Counts and rates cover the
+worker lifetime. P50, P95 and P99 use nearest ranks from the latest 1,024
+completed observations in each series. Empty rates and percentiles are null.
+Rates are fractions of all observations. Failures include timeouts, rejections
+include rate limits, and cancellations have their own count. The last outcome
+and its age describe observed traffic. No provider polling, persistence or
+cross-worker aggregation occurs. Restarting the process clears the series.
+
+- API duration includes streaming and background work. An HTTP success records
+  transport completion even when an SSE payload reports a business error.
+- Database checkout timing includes the asynchronous slot wait and runtime
+  login validation. Pool utilization divides unavailable connections by maximum
+  capacity. Unavailable connections may include setup or reset work. The pool
+  waiting count excludes tasks waiting for an application slot.
+- Groq timing covers actual HTTP dispatches after budget admission. HTTP 2xx
+  measures transport success. Plan quality is assessed separately.
+- Gmail and Brevo measure send attempts, including preparation and provider
+  acceptance. Only delivery receipts from the recipient system can confirm
+  inbox delivery. Development console mail is excluded.
+
+For a local comparison run `python tests/benchmark_monitoring.py` with
+`PYTHONPATH=backend`. This measures middleware and JSON formatting with a null
+log sink. It excludes network, database and log collector latency.
+
 ## Recover a member account or change a password
 
 From **Sign in**, choose **Forgot your password or username?** or open `/recover`. An email address also works as a login identifier. For a forgotten password, enter the registered email, use the latest eight-digit recovery code and choose a different password (10 to 128 characters). The public request response is the same for eligible and unavailable accounts. A successful request response does not guarantee delivery.

@@ -1,5 +1,4 @@
 """Member recovery and signed-in password changes."""
-import logging
 
 import httpx
 
@@ -7,8 +6,8 @@ from app.auth.admin_security import reserve_shared
 from app.auth.email_otp import EmailDeliveryError
 from app.auth.security import constant_time_equals, generate_numeric_otp, hash_password, hmac_sha256_hex, verify_password
 from app.auth.service import AuthServiceError
+from app.operations import Event, notice
 
-logger = logging.getLogger(__name__)
 INVALID = "This recovery code is invalid or expired. Request a new code if needed."
 
 
@@ -34,7 +33,7 @@ def _deliver(method, **kwargs):
     try:
         method(**kwargs)
     except (EmailDeliveryError, httpx.HTTPError):
-        logger.warning("Password email delivery failed")
+        notice(Event.PASSWORD)
 
 
 def request_code(conn, settings, email, sender, tasks):

@@ -295,13 +295,16 @@ def test_chat_sse_clarification_hitl_approval_csv_and_isolation_on_neon(monkeypa
     listed = q_list.json()["approvals"]
     assert any(a["approval_id"] == approval_id and "proposed_sql" not in a for a in listed)
 
-    def fail_receipt_write(*args: Any, **kwargs: Any) -> None:
-        raise RuntimeError("Synthetic interruption before the receipt is saved")
+    from unittest.mock import Mock
 
+    fail_receipt_write = Mock(side_effect=RuntimeError("Synthetic interruption before the receipt is saved"))
     with monkeypatch.context() as fault:
         fault.setattr(chat_routes, "write_query_audit_log", fail_receipt_write)
-        with pytest.raises(RuntimeError, match="Synthetic interruption"):
-            co_client.post(f"/api/v1/chat/approvals/{approval_id}", json={"decision": "approve"})
+        interrupted = co_client.post(f"/api/v1/chat/approvals/{approval_id}", json={"decision": "approve"})
+        fail_receipt_write.assert_called_once()
+        assert interrupted.status_code == 500
+        assert interrupted.json() == {"detail": "Internal service error."}
+        assert uuid.UUID(interrupted.headers["x-request-id"]).version == 4
     with connect_direct() as conn:
         assert conn.execute(
             "SELECT status, result_audit_id FROM agent_core.hitl_approvals WHERE approval_id = %s",
