@@ -16,6 +16,7 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from app.metrics import Service, measure
 from app.config import Settings
 from app.security.dlp import scan_and_redact
 
@@ -306,7 +307,7 @@ class FreeCloudLlmRouter:
             return LlmRouterError(code, latency_ms=round((time.perf_counter() - start) * 1000))
 
         try:
-            async with asyncio.timeout(self.settings.llm_timeout_seconds):
+            async with asyncio.timeout(self.settings.llm_timeout_seconds) as deadline:
                 manager = nullcontext(self._client) if self._client is not None else httpx.AsyncClient(
                     transport=self.transport,
                 )
@@ -319,7 +320,10 @@ class FreeCloudLlmRouter:
                     # A worker may serve different tenants. Never forward a prior response cookie.
                     request.headers.pop("cookie", None)
                     async with self.budget.reserve(tenant_id, self.user_id) if self.budget else nullcontext():
-                        response = await client.send(request, follow_redirects=False)
+                        with measure(Service.GROQ, deadline=deadline) as observation:
+                            response = await client.send(request, follow_redirects=False)
+                            if observation is not None:
+                                observation.http_status(response.status_code)
                         if self.budget:
                             self.budget.observe(response)
         except (TimeoutError, httpx.TimeoutException):

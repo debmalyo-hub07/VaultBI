@@ -411,6 +411,10 @@ export function updateAdminUserRole(
   });
 }
 
+export function fetchOperationalMetrics(signal: AbortSignal) {
+  return jsonFetch<unknown>("/api/admin/admin/operations/metrics", { cache: "no-store", signal });
+}
+
 export async function fetchAdminTelemetry(signal?: AbortSignal): Promise<AdminTelemetryPayload> {
   return jsonFetch<AdminTelemetryPayload>("/api/admin/admin/telemetry", { method: "GET", signal });
 }

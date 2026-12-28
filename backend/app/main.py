@@ -20,6 +20,8 @@ from app.api.auth_routes import router as auth_router
 from app.api.chat_routes import router as chat_router
 from app.api.google_auth_routes import router as google_auth_router
 from app.auth.service import AuthServiceError
+from app.metrics import Metrics
+from app.operations import Event, RequestLog, notice, private_logging
 from app.config import CONSOLE_OTP_ENVIRONMENTS, get_settings
 from app.db.connection import ActorPermissionChanged, connect_runtime, runtime_pool, validate_runtime_url
 
@@ -28,6 +30,7 @@ from app.db.connection import ActorPermissionChanged, connect_runtime, runtime_p
 async def _lifespan(app: FastAPI):
     # Each worker owns its clients. Lifespan state is scoped to its event loop.
     async with AsyncExitStack() as stack:
+        stack.enter_context(private_logging())
         state = {}
         settings = app.state.settings
         url = os.getenv("DATABASE_URL_RUNTIME", "").strip()
@@ -59,8 +62,10 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-Export-SHA256", "Content-Disposition", "x-vercel-ai-ui-message-stream"],
+        expose_headers=["X-Request-ID", "X-Export-SHA256", "Content-Disposition", "x-vercel-ai-ui-message-stream"],
     )
+    app.state.metrics = Metrics()
+    app.add_middleware(RequestLog, metrics=app.state.metrics)
     app.include_router(auth_router)
     app.include_router(google_auth_router)
     app.include_router(chat_router)
@@ -68,6 +73,7 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(PoolTimeout)
     async def runtime_busy(request: Request, error: PoolTimeout) -> JSONResponse:
+        notice(Event.BUSY)
         return JSONResponse(status_code=503, content={"detail": "The database is busy. Please retry shortly."})
 
     @app.exception_handler(ActorPermissionChanged)
@@ -85,6 +91,7 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(psycopg.Error)
     async def database_error(_request: Request, _error: psycopg.Error) -> JSONResponse:
+        notice(Event.DATABASE)
         return JSONResponse(status_code=503, content={"detail": "Database service unavailable."})
 
     @app.get("/livez", tags=["health"])

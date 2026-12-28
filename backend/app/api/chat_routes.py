@@ -16,6 +16,7 @@ from fastapi.responses import StreamingResponse
 from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, Field
 
+from app.operations import Event, notice
 from app.agent.formatter import (
     build_inline_vega_lite_spec,
     build_query_result_snapshot,
@@ -174,8 +175,10 @@ async def stream_bi_chat(
             await queue.put(AgentStreamEvent("text-delta", {"delta": str(exc)}))
             await queue.put(AgentStreamEvent("finish", {"finishReason": "error"}))
         except PoolTimeout:
+            notice(Event.BUSY)
             await queue.put(AgentStreamEvent("error", {"errorText": "The database is busy. Please retry shortly."}))
         except Exception:
+            notice(Event.STREAM)
             await queue.put(AgentStreamEvent("error", {"errorText": "The analysis failed. Try again."}))
         finally:
             try:

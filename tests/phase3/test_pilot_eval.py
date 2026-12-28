@@ -369,7 +369,7 @@ async def _stress_chat(turn, pool, totals, daily, clients, rounds):
 
 @pytest.mark.db
 @pytest.mark.runtime
-async def test_concurrent_pooled_chat():
+async def test_concurrent_pooled_chat(monkeypatch):
     """Share one worker and real PostgreSQL sessions across two synthetic workspaces."""
     from app.api.auth_routes import get_settings_dep
     from app.api.chat_routes import get_llm_router
@@ -418,6 +418,7 @@ async def test_concurrent_pooled_chat():
             active -= 1
 
     planner = FreeCloudLlmRouter(settings, transport=httpx.MockTransport(provider))
+    monkeypatch.setenv("DEFAULT_TENANT_ID", str(tenants[0]))
     app = create_app()
     app.dependency_overrides[get_llm_router] = lambda: planner
     clients = {}
@@ -604,6 +605,23 @@ async def test_concurrent_pooled_chat():
                 await asyncio.sleep(0.01)
         recovered = await asyncio.gather(*(turn(k) for k in names))
         assert all(_reconciles(r, totals[k[0]]) for k, r in zip(names, recovered))
+
+        metrics_path = "/api/v1/admin/operations/metrics"
+        for (tenant, role), caller in clients.items():
+            response = await caller.get(metrics_path)
+            if tenant == tenants[0] and role == "admin":
+                assert response.status_code == 200
+                assert response.headers["cache-control"] == "private, no-store"
+                data = response.json()
+                assert data["database_checkout"]["counts"]["timeout"] >= 2
+                assert data["groq"]["counts"]["timeout"] >= len(names)
+                assert data["pool"]["capacity"] == pool.max_size
+                assert data["api"]["counts"]["failure"] >= 1
+                assert not any(name in response.text for name in names.values())
+                assert not any(str(t) in response.text for t in tenants)
+            else:
+                assert response.status_code in (401, 403)
+                assert "latency_ms" not in response.text
 
         pending = await paused_batch(names)
         try:

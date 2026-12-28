@@ -201,3 +201,31 @@ it("pins a hosted portal to its configured HTTPS host and secures the browser co
   expect(accepted.status).toBe(200);
   expect(accepted.headers.get("set-cookie")).toMatch(/; Secure/i);
 });
+
+it.each([false, true])("relays only a backend-generated request ID (stream=%s)", async stream => {
+  const id = "b".repeat(32);
+  const upstream = jest.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(new Response("failure", { status: 503, headers: { "x-request-id": id } }))
+    .mockResolvedValueOnce(new Response("ok", { headers: { "x-request-id": "private-value" } }));
+  const send = () => {
+    const request = new NextRequest("https://app.example.test/api/proxy/chat/stream", {
+      method: "POST", headers: { origin: "https://app.example.test", "x-request-id": "a".repeat(32) },
+    });
+    return stream ? streamPortalChat(request, "user") : forwardBackendRequest(request, ["chat", "stream"], "user");
+  };
+  expect((await send()).headers.get("x-request-id")).toBe(id);
+  expect(new Headers(upstream.mock.calls[0][1]?.headers).has("x-request-id")).toBe(false);
+  expect((await send()).headers.has("x-request-id")).toBe(false);
+});
+
+it("routes diagnostics privately and blocks the user proxy", async () => {
+  const upstream = jest.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ scope: "worker" }));
+  const path = ["admin", "operations", "metrics"];
+  const request = new NextRequest("https://app.example.test/api/admin/admin/operations/metrics");
+  expect((await forwardBackendRequest(request, path, "user")).status).toBe(403);
+  expect(upstream).not.toHaveBeenCalled();
+  const result = await forwardBackendRequest(request, path, "admin");
+  expect(result.status).toBe(200);
+  expect(result.headers.get("cache-control")).toBe("private, no-store");
+  expect(String(upstream.mock.calls[0][0])).toMatch(/\/api\/v1\/admin\/operations\/metrics$/);
+});

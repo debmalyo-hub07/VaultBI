@@ -7,7 +7,6 @@ strictly use HTTPS APIs: Gmail REST API (port 443) or Brevo REST API (port 443).
 from __future__ import annotations
 
 import base64
-import logging
 import sys
 from dataclasses import dataclass
 from email.message import EmailMessage
@@ -17,11 +16,11 @@ import httpx
 
 from app.auth.email_templates import SENDER_NAME, EmailContent, blocked_signin_message, invitation_message, otp_message, password_changed_message
 from app.config import CONSOLE_OTP_ENVIRONMENTS, Settings
+from app.metrics import ProviderError, Service, measure
+from app.operations import Event, notice
 
-logger = logging.getLogger("fintech_bi.email_otp")
 
-
-class EmailDeliveryError(RuntimeError):
+class EmailDeliveryError(ProviderError):
     """Raised when an upstream HTTPS OTP email provider fails."""
 
 
@@ -91,11 +90,11 @@ class ConsoleEmailOtpSender:
         return
 
     def send_security_alert(self, *, to_email: str) -> None:
-        logger.info("Sign-in challenge locked.")
+        notice(Event.LOCKED)
 
     def send_admin_invitation(self, *, to_email: str, link: str) -> None:
         # The authorized operator receives the development link in the UI.
-        logger.info("Administrator invitation prepared for %s", _mask_email(to_email))
+        notice(Event.INVITE)
 
 
 @dataclass(frozen=True, repr=False)
@@ -119,7 +118,7 @@ class GmailRestOtpSender:
             },
         )
         if not 200 <= resp.status_code < 300:
-            raise EmailDeliveryError(f"Gmail OAuth token refresh failed ({resp.status_code}).")
+            raise EmailDeliveryError(f"Gmail OAuth token refresh failed ({resp.status_code}).", status=resp.status_code)
         token = resp.json().get("access_token")
         if not token:
             raise EmailDeliveryError("Gmail OAuth token response missing access_token.")
@@ -159,6 +158,7 @@ class GmailRestOtpSender:
     def send_admin_invitation(self, *, to_email: str, link: str) -> None:
         self._send(to_email, invitation_message(link))
 
+    @measure(Service.GMAIL)
     def _send(self, to_email: str, message: EmailContent) -> str:
         if not all([self.sender_email, self.client_id, self.client_secret, self.refresh_token]):
             raise EmailDeliveryError("Gmail REST API credentials are incomplete in .env.")
@@ -178,7 +178,7 @@ class GmailRestOtpSender:
                 json={"raw": encoded_raw},
             )
             if not 200 <= resp.status_code < 300:
-                raise EmailDeliveryError(f"Gmail REST send failed ({resp.status_code}).")
+                raise EmailDeliveryError(f"Gmail REST send failed ({resp.status_code}).", status=resp.status_code)
             msg_id = resp.json().get("id", "sent")
             return f"gmail:{msg_id}"
 
@@ -226,6 +226,7 @@ class BrevoRestOtpSender:
     def send_admin_invitation(self, *, to_email: str, link: str) -> None:
         self._send(to_email, invitation_message(link))
 
+    @measure(Service.BREVO)
     def _send(self, to_email: str, message: EmailContent, to_name: str | None = None) -> str:
         if not self.api_key or not self.sender_email:
             raise EmailDeliveryError("Brevo API credentials (BREVO_API_KEY, BREVO_SENDER_EMAIL) are missing.")
@@ -248,7 +249,7 @@ class BrevoRestOtpSender:
                 },
             )
             if not 200 <= resp.status_code < 300:
-                raise EmailDeliveryError(f"Brevo REST send failed ({resp.status_code}).")
+                raise EmailDeliveryError(f"Brevo REST send failed ({resp.status_code}).", status=resp.status_code)
             msg_id = resp.json().get("messageId", "sent")
             return f"brevo:{msg_id}"
 

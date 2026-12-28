@@ -3,11 +3,8 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
-  logging: { incomingRequests: { ignore: [
-    /^\/api\/proxy\/auth\/google\/callback(?:\?|$)/,
-    /^\/(?:api\/)?admin(?:\/|\?|$)/i,
-    /^\/(?:join|verify-otp|api\/proxy\/auth)(?:\/|\?|$)/i,
-  ] } },
+  // URLs can contain private entries, OAuth codes and invitation parameters.
+  logging: { incomingRequests: false },
   webpack: (config) => {
     config.resolve.alias.canvas = false;
     return config;

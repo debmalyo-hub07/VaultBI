@@ -1,5 +1,4 @@
 """Administrator timeline and append-only workspace email attempts."""
-import logging
 import uuid
 
 import httpx
@@ -12,8 +11,7 @@ from app.auth.email_templates import workspace_message
 from app.auth.security import hmac_sha256_hex
 from app.auth.service import AuthServiceError
 from app.db.connection import actor_transaction, connect_runtime
-
-logger = logging.getLogger(__name__)
+from app.operations import Event, notice
 
 
 def history(conn, actor, filters):
@@ -69,7 +67,7 @@ def dispatch(sender, email, kind, origin, tenant, attempt_id, conn=None):
         outcome = sender.send_workspace(to_email=email, message=workspace_message(kind, origin))
     except (EmailDeliveryError, httpx.HTTPError, ValueError):
         outcome = "failed"
-        logger.warning("Workspace notification failed for %s", kind)
+        notice(Event.DELIVERY)
 
     def record(db):
         with db.transaction():
@@ -85,7 +83,7 @@ def dispatch(sender, email, kind, origin, tenant, attempt_id, conn=None):
         else:
             record(conn)
     except psycopg.Error:
-        logger.warning("Workspace notification outcome unconfirmed")
+        notice(Event.UNCONFIRMED)
     return outcome
 
 

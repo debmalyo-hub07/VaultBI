@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 import { motion } from "motion/react";
 import {
   Activity,
+  Gauge,
   Bot,
   ChevronLeft,
   ChevronRight,
@@ -40,6 +41,7 @@ const NAV_ITEMS = [
   { href: "/admin/copilot", label: "Admin AI Copilot", icon: Bot, exact: false },
   { href: "/admin/users", label: "Users & Access", icon: Users, exact: false },
   { href: "/admin/model-studio", label: "Model Studio", icon: Cpu, exact: false },
+  { href: "/admin/diagnostics", label: "Diagnostics", icon: Gauge, exact: false },
   { href: "/admin/governance", label: "Governance & OTP", icon: ShieldCheck, exact: false },
 ];
 

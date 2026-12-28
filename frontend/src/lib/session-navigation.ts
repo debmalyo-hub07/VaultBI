@@ -1,5 +1,5 @@
 const adminPages = new Set([
-  "/admin", "/admin/copilot", "/admin/governance", "/admin/model-studio", "/admin/users", "/admin/invitations", "/admin/profile",
+  "/admin", "/admin/copilot", "/admin/diagnostics", "/admin/governance", "/admin/model-studio", "/admin/users", "/admin/invitations", "/admin/profile",
 ]);
 const userPages = new Set(["/workspace", "/profile"]);
 const publicSitePages = new Set([
