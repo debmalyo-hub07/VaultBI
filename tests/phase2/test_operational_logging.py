@@ -231,7 +231,9 @@ def test_request_metrics_are_per_app_and_private(api, records):
             client.post(f"/api/v1/auth/admin/probe/{status}?secret=private-marker")
         client.get("/livez")
     snapshot = api.state.metrics.snapshot()
-    assert snapshot["api"]["rates"] == {"success": 0.25, "failure": 0.25, "rejected": 0.5, "cancelled": 0}
+    assert snapshot["api"]["rates"] == {"success": 0, "failure": 0.333333, "rejected": 0.666667, "cancelled": 0}
+    assert snapshot["health"]["counts"]["success"] == 1
+    assert snapshot["http_total"] == 4
     assert snapshot["api"]["counts"]["rate_limited"] == 1
     assert create_app().state.metrics.snapshot()["api"]["total"] == 0
     assert "private-marker" not in str(snapshot)
@@ -343,3 +345,155 @@ def test_broken_log_sink_does_not_interrupt_requests(api, monkeypatch):
             assert response.status_code == status
             assert "private-marker" not in response.text
             assert response.headers["x-request-id"]
+
+
+def test_monitoring_does_not_dilute_application_failures(api, records, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from app.api.auth_routes import get_current_admin
+
+    @contextmanager
+    def offline(*args, **kwargs):
+        raise psycopg.OperationalError("private-marker")
+        yield
+
+    monkeypatch.setattr("app.main.connect_runtime", offline)
+    api.dependency_overrides[get_current_admin] = lambda: SimpleNamespace(
+        tenant_id=api.state.settings.default_tenant_id
+    )
+    metrics = "/api/v1/admin/operations/metrics"
+
+    @api.get("/synthetic-success")
+    async def ok():
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        assert client.post("/api/v1/auth/admin/probe/503").status_code == 503
+        for n in range(100):
+            response = client.get(metrics + "?marker=private-marker")
+            assert response.status_code == 200
+            data = response.json()
+            assert data["diagnostics"]["total"] == n
+            assert data["api"]["total"] == data["api"]["samples"] == 1
+            assert data["api"]["last_outcome"] == "failure"
+            assert data["api"]["rates"]["failure"] == 1
+            assert data["http_total"] == n + 1
+        for path in ("/livez", "/healthz", "/readyz"):
+            assert client.get(path).status_code == (200 if path == "/livez" else 503)
+        snapshot = api.state.metrics.snapshot()
+        assert snapshot["health"]["counts"]["failure"] == 2
+        assert snapshot["api"]["last_outcome"] == "failure"
+        assert snapshot["http_total"] == 104
+        assert client.get("/synthetic-success").status_code == 200
+        assert api.state.metrics.snapshot()["api"]["rates"]["failure"] == 0.5
+    events = records()
+    assert sum(row["event"] == Event.REQUEST for row in events) == 105
+    assert sum(row["event"] == Event.DATABASE for row in events) == 1
+    assert "private-marker" not in str(records())
+
+
+@pytest.mark.asyncio
+async def test_mixed_monitoring_reads_and_denials_reconcile(api, records):
+    from types import SimpleNamespace
+    from app.api.auth_routes import get_current_admin
+
+    api.dependency_overrides[get_current_admin] = lambda: SimpleNamespace(tenant_id=uuid.uuid4())
+    path = "/api/v1/admin/operations/metrics"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://testserver") as client:
+        responses = await asyncio.gather(*(
+            client.get(url, headers={"X-Request-ID": "private-marker"})
+            for url in (path, "/livez", path + "/unknown", "/unknown?path=/livez") * 25
+        ))
+    assert [r.status_code for r in responses] == [403, 200, 404, 404] * 25
+    assert len({r.headers["x-request-id"] for r in responses}) == 100
+    data = api.state.metrics.snapshot()
+    assert data["http_total"] == len(records()) == 100
+    assert data["diagnostics"]["counts"]["rejected"] == 25
+    assert data["health"]["total"] == 25
+    assert data["api"]["counts"]["rejected"] == 50
+    assert "private-marker" not in str(data)
+
+
+def test_incident_window_and_first_recovery(monkeypatch):
+    from types import SimpleNamespace
+    from app import metrics as mod
+    from app.metrics import Metrics, Outcome, Service
+
+    now = 1000
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: now))
+    metrics = Metrics()
+    metrics.record(Service.API, Outcome.TIMEOUT, 7)
+    now += 2
+    for outcome in (Outcome.CANCELLED, Outcome.REJECTED, Outcome.RATE_LIMITED):
+        metrics.record(Service.API, outcome, 1)
+    metrics.record(Service.DIAGNOSTICS, Outcome.SUCCESS, 1)
+    row = metrics.snapshot()["api"]
+    assert row["recovery_age_s"] is None
+    assert [i["outcome"] for i in row["incidents"]] == ["rate_limited", "rejected", "timeout"]
+    assert row["last_failure"]["age_s"] == 2
+    assert row["last_failure"]["at"].endswith("+00:00")
+    metrics.record(Service.API, Outcome.SUCCESS, 1)
+    now += 298
+    metrics.record(Service.API, Outcome.SUCCESS, 1)
+    row = metrics.snapshot()["api"]
+    assert len(row["incidents"]) == 3 and row["recovery_age_s"] == 298
+    now += 3
+    row = metrics.snapshot()["api"]
+    assert row["incidents"] == [] and row["last_failure"]["age_s"] == 303
+    assert row["recovery_age_s"] == 301
+    metrics.record(Service.API, Outcome.FAILURE, 1)
+    row = metrics.snapshot()["api"]
+    assert row["last_failure"]["outcome"] == "failure" and row["recovery_age_s"] is None
+    assert Metrics().snapshot()["api"]["last_failure"] is None
+
+
+def test_incident_history_bound_and_isolation():
+    from app.metrics import INCIDENT_LIMIT, Metrics, Outcome, Service
+
+    metrics = Metrics()
+    metrics.record(Service.BREVO, Outcome.FAILURE, 1)
+    for _ in range(INCIDENT_LIMIT + 5):
+        metrics.record(Service.BREVO, Outcome.RATE_LIMITED, 1)
+    row = metrics.snapshot()["brevo"]
+    assert len(row["incidents"]) == INCIDENT_LIMIT
+    assert all(set(i) == {"at", "outcome", "age_s"} for i in row["incidents"])
+    assert row["last_failure"]["outcome"] == "failure"
+    assert row["counts"]["rate_limited"] == INCIDENT_LIMIT + 5
+    row["incidents"].clear()
+    assert len(metrics.snapshot()["brevo"]["incidents"]) == INCIDENT_LIMIT
+    assert metrics.snapshot()["gmail"]["incidents"] == []
+
+
+@pytest.mark.asyncio
+async def test_stream_interrupt_and_recovery(records):
+    from app.metrics import Metrics
+    from app.operations import RequestLog
+
+    metrics = Metrics()
+
+    async def send(message):
+        pass
+
+    async def stream(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200,
+                    "headers": [(b"content-type", b"text/event-stream; charset=utf-8")]})
+        if scope["mode"] == "abort":
+            raise RuntimeError("private-marker")
+        if scope["mode"] == "cancel":
+            raise asyncio.CancelledError
+        await send({"type": "http.response.body", "body": b"private-marker",
+                    "more_body": scope["mode"] == "short"})
+
+    app = RequestLog(stream, metrics)
+    for mode, exception in (("abort", RuntimeError), ("cancel", asyncio.CancelledError)):
+        with pytest.raises(exception):
+            await app({"type": "http", "mode": mode}, None, send)
+    await app({"type": "http", "mode": "short"}, None, send)
+    assert metrics.snapshot()["stream"]["recovery_age_s"] is None
+    await app({"type": "http", "mode": "complete"}, None, send)
+    data = metrics.snapshot()
+    row = data["stream"]
+    assert row["counts"]["interrupted"] == 2 and row["counts"]["cancelled"] == 1
+    assert row["rates"]["failure"] == 0.5 and row["recovery_age_s"] is not None
+    assert data["http_total"] == row["total"] == 4
+    assert "private-marker" not in str(data) + str(records())

@@ -16,6 +16,7 @@ from fastapi.responses import StreamingResponse
 from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, Field
 
+from app.metrics import Outcome
 from app.operations import Event, notice
 from app.agent.formatter import (
     build_inline_vega_lite_spec,
@@ -166,6 +167,7 @@ async def stream_bi_chat(
                 if event.event_type == "data-stage-status":
                     await asyncio.sleep(0)
         except (ActorPermissionChanged, ThreadAccessError) as exc:
+            request.scope["vaultbi.stream_outcome"] = Outcome.REJECTED
             await queue.put(
                 AgentStreamEvent(
                     "data-safety-gate",
@@ -175,6 +177,7 @@ async def stream_bi_chat(
             await queue.put(AgentStreamEvent("text-delta", {"delta": str(exc)}))
             await queue.put(AgentStreamEvent("finish", {"finishReason": "error"}))
         except PoolTimeout:
+            request.scope["vaultbi.stream_outcome"] = Outcome.TIMEOUT
             notice(Event.BUSY)
             await queue.put(AgentStreamEvent("error", {"errorText": "The database is busy. Please retry shortly."}))
         except Exception:
@@ -207,7 +210,20 @@ async def stream_bi_chat(
 
                 if item is None:
                     break
+                if item.event_type == "data-safety-gate" and item.data.get("passed") is False:
+                    level = item.data.get("level")
+                    outcome = Outcome.REJECTED
+                    if level == "LLM_ROUTER":
+                        outcome = {
+                            "timeout": Outcome.TIMEOUT,
+                            "rate_limited": Outcome.RATE_LIMITED,
+                            "sensitive_context": Outcome.REJECTED,
+                        }.get(item.data.get("code"), Outcome.FAILURE)
+                    elif level == "L1_EXPLAIN":
+                        outcome = Outcome.FAILURE
+                    request.scope["vaultbi.stream_outcome"] = outcome
                 if item.event_type == "error":
+                    request.scope.setdefault("vaultbi.stream_outcome", Outcome.FAILURE)
                     yield _format_sse_frame({"type": "error", **item.data})
                     break
 
@@ -219,6 +235,8 @@ async def stream_bi_chat(
                         {"type": "text-delta", "id": text_id, "delta": item.data.get("delta", "")}
                     )
                 elif item.event_type == "finish":
+                    if item.data.get("finishReason") == "error":
+                        request.scope.setdefault("vaultbi.stream_outcome", Outcome.FAILURE)
                     if text_started:
                         yield _format_sse_frame({"type": "text-end", "id": text_id})
                         text_started = False

@@ -14,7 +14,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.metrics import Metrics, Outcome, Service, current
+from app.metrics import Metrics, Outcome, Service, current, http_service
 
 
 class Event(StrEnum):
@@ -80,10 +80,10 @@ def private_logging():
             source.removeFilter(suppress_raw)
 
 
-def _category(scope: Scope) -> str:
+def _category(scope: Scope, service: Service) -> str:
     # Only inspect the registered template. A 404 can contain arbitrary path data.
     path = getattr(scope.get("route"), "path", "")
-    if path in ("/livez", "/healthz", "/readyz"):
+    if service == Service.HEALTH:
         return "health"
     for prefix, category in (
         ("/api/v1/auth/admin/", "admin_auth"),
@@ -122,18 +122,25 @@ class RequestLog:
         started = time.perf_counter()
         status = None
         outcome = "incomplete"
+        is_stream = ended = False
 
         async def forward(message: Message) -> None:
-            nonlocal status
+            nonlocal status, is_stream, ended
             if message["type"] == "http.response.start":
                 status = message["status"]
-                MutableHeaders(scope=message)["X-Request-ID"] = request_id
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-ID"] = request_id
+                is_stream = headers.get("content-type", "").split(";")[0].strip().lower() == "text/event-stream"
             await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                ended = True
 
         try:
             await self.app(scope, receive, forward)
             if status is not None:
-                if status >= 500:
+                if is_stream and not ended:
+                    outcome = "incomplete"
+                elif status >= 500:
                     outcome = "server_error"
                 elif status == 429:
                     outcome = "rate_limited"
@@ -165,9 +172,19 @@ class RequestLog:
                 elif outcome in ("denied", "rate_limited"):
                     level = logging.WARNING
                 duration = (time.perf_counter() - started) * 1000
+                service = http_service(scope)
                 if self.metrics is not None:
-                    self.metrics.record(Service.API, _OUTCOMES.get(outcome, Outcome.FAILURE), duration)
-                _emit(Event.REQUEST, level, category=_category(scope), method=method,
+                    transport = _OUTCOMES.get(outcome, Outcome.FAILURE)
+                    self.metrics.record(service, transport, duration)
+                    if is_stream:
+                        # The generator marks semantic errors without parsing or storing SSE payloads.
+                        stream = transport
+                        if not ended and transport != Outcome.CANCELLED:
+                            stream = Outcome.INTERRUPTED
+                        elif transport == Outcome.SUCCESS:
+                            stream = scope.get("vaultbi.stream_outcome", Outcome.SUCCESS)
+                        self.metrics.record(Service.STREAM, stream, duration)
+                _emit(Event.REQUEST, level, category=_category(scope, service), method=method,
                       status=status, outcome=outcome, duration_ms=round(duration, 2))
             finally:
                 current.reset(context)
