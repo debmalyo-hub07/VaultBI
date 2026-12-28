@@ -26,6 +26,7 @@ class Event(StrEnum):
     PASSWORD = "auth.password_notice_failed"
     STREAM = "chat.stream_failed"
     BUSY = "database.pool_timeout"
+    QUEUE_FULL = "database.queue_full"
     DATABASE = "database.error"
     POOL = "database.pool_warning"
 

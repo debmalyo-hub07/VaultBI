@@ -297,7 +297,182 @@ def _receipt_matches(client, role, events, expected):
     return len(rows) == 1 and rows[0].get("currency") == "USD" and Decimal(rows[0]["gpv_minor"]) == expected
 
 
-async def _stress_chat(turn, pool, totals, daily, clients, rounds):
+def _ranks(values):
+    ordered = sorted(values)
+    return [round(ordered[math.ceil(p * len(ordered)) - 1], 1) for p in (.5, .95, .99)] if ordered else []
+
+
+@contextmanager
+def _capacity_probe(state):
+    """Time fixed boundaries only in the opt-in test. Context follows the SSE producer task."""
+    from contextvars import ContextVar
+    from functools import wraps
+    from app.agent import pipeline
+    from app.api import auth_routes
+
+    current = ContextVar("capacity_sample", default=None)
+    rows = []
+
+    @contextmanager
+    def span(key):
+        row = current.get()
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            if row is not None:
+                row[key] = row.get(key, 0) + (time.perf_counter() - start) * 1000
+
+    def observe(target, attr, label):
+        original = getattr(target, attr)
+
+        @wraps(original)
+        async def timed(*args, **kwargs):
+            key = label
+            if attr == "_db_call":
+                key = {"execute_checked": "execution", "run_explain_guard": "explain",
+                       "write_query_audit_log": "audit", "save_chat_message": "history_write"}.get(
+                           getattr(getattr(args[0], "func", args[0]), "__name__", ""), "context_read")
+            if key == "checkout":
+                row = current.get()
+                if row is not None:
+                    row["checkouts"] = row.get("checkouts", 0) + 1
+                    phase = "resume" if args[2] is not None else "initial"
+                    with span(phase), span(key):
+                        result = await original(*args, **kwargs)
+                    started = time.perf_counter()
+
+                    def released():
+                        name = phase + "_hold"
+                        row[name] = row.get(name, 0) + (time.perf_counter() - started) * 1000
+
+                    args[1].callback(released)
+                    return result
+            with span(key):
+                return await original(*args, **kwargs)
+
+        @wraps(original)
+        def sync(*args, **kwargs):
+            with span(label):
+                return original(*args, **kwargs)
+
+        patch.setattr(target, attr, timed if asyncio.iscoroutinefunction(original) else sync)
+
+    @contextmanager
+    def sample(workspace, submitted=None):
+        assert workspace in ("A", "B") and len(rows) < 100
+        row = {"workspace": workspace}
+        if submitted is not None:
+            row["start_delay"] = (time.perf_counter() - submitted) * 1000
+        rows.append(row)
+        token = current.set(row)
+        try:
+            with span("complete"):
+                yield
+        finally:
+            current.reset(token)
+
+    def report(label):
+        # Sum repeated operations per turn first. The slot wait is part of checkout.
+        timings = {}
+        for row in rows:
+            if "slot_wait" in row and row["complete"] > 0:
+                row["wait_percent"] = 100 * row["slot_wait"] / row["complete"]
+                row["checkout_other"] = row["checkout"] - row["slot_wait"]
+        for key in sorted({k for row in rows for k in row} - {"workspace"}):
+            values = [row[key] for row in rows if key in row]
+            timings[key] = [len(values), *_ranks(values)]
+        for group in ("A", "B"):
+            values = [r["complete"] for r in rows if r["workspace"] == group]
+            timings[group] = [len(values), *_ranks(values)]
+        print("CAPACITY", label, json.dumps(timings, separators=(",", ":")), flush=True)
+        rows.clear()
+        return timings
+
+    with pytest.MonkeyPatch.context() as patch:
+        observe(state["checkout_slots"], "acquire", "slot_wait")
+        observe(auth_routes, "_checkout_runtime", "checkout")
+        observe(state["planner_budget"].slots, "acquire", "admission")
+        observe(pipeline, "_db_call", "db")
+        for name in ("compute_deterministic_metrics", "build_inline_vega_lite_spec",
+                     "explain_sql_plain_english", "build_query_result_snapshot"):
+            observe(pipeline, name, "formatting")
+        yield sample, report
+
+
+async def _planner_baseline(app, state, clients, turn, totals, sample, report):
+    """Two four-role bursts within the default ten dispatches/minute, using the real router."""
+    from app.api.chat_routes import get_llm_router
+
+    async def delayed(request):
+        await asyncio.sleep(.05)
+        return _scripted_provider(request)
+
+    # Same actors in each burst. Cold refers to first chat after login, not a cold database.
+    tenants = list(totals)
+    keys = [(tenants[i % 2], role) for i, role in enumerate(VALID_ROLES)]
+    assert all(k in clients for k in keys)
+
+    async def run(key):
+        with sample("A" if key[0] == tenants[0] else "B"):
+            result = await turn(key)
+        assert _reconciles(result, totals[key[0]]), "Unexpected synthetic planner result"
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(delayed)) as mock:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.delitem(app.dependency_overrides, get_llm_router)
+            patch.setitem(state, "planner_client", mock)
+            for phase in ("first", "warm"):
+                await asyncio.gather(*(run(key) for key in keys))
+                measured = report(phase)
+                assert measured["admission"][0] == len(keys)
+                assert measured["execution"][0] == len(keys)
+
+
+async def _skew_and_retention(turn, totals, state):
+    """Separate untimed-for-capacity runs. Track traced allocations without retaining payloads."""
+    import tracemalloc
+
+    async def one(key):
+        start = time.perf_counter()
+        assert _reconciles(await turn(key), totals[key[0]])
+        return round((time.perf_counter() - start) * 1000, 1)
+
+    tenants = list(totals)
+    roles = list(VALID_ROLES)
+    owned = not tracemalloc.is_tracing()
+    if owned:
+        tracemalloc.start()
+    try:
+        for i in range(4):
+            keys = [(tenants[i % 2], roles[n % len(roles)]) for n in range(24)]
+            keys.append((tenants[1 - i % 2], roles[i % len(roles)]))
+            times = await asyncio.gather(*(one(k) for k in keys))
+            await asyncio.sleep(.25)
+            gc.collect()
+            slots = state["checkout_slots"]
+            assert slots.available == slots.capacity and not slots.waiting
+            print("SKEW", i + 1, "majority_p95", _ranks(times[:-1])[1], "minority", times[-1],
+                  "traced_bytes", *tracemalloc.get_traced_memory(), flush=True)
+        await asyncio.sleep(2)
+        gc.collect()
+        print("SKEW idle_bytes", *tracemalloc.get_traced_memory(), flush=True)
+        if owned:
+            # Only emit fixed categories, never source paths or allocation contents.
+            retained = {}
+            for stat in tracemalloc.take_snapshot().statistics("filename"):
+                path = stat.traceback[0].filename.replace("\\", "/")
+                group = next((name for name in ("logging", "_pytest", "httpx", "asyncio", "psycopg",
+                                                "pydantic", "backend/app", "tests/phase3")
+                              if "/" + name + "/" in path), "other")
+                retained[group] = retained.get(group, 0) + stat.size
+            print("SKEW retained", json.dumps(retained), flush=True)
+    finally:
+        if owned:
+            tracemalloc.stop()
+
+
+async def _stress_chat(turn, pool, totals, daily, clients, rounds, sample, report):
     """Opt-in mixed-role bursts, timed from batch submission through SSE completion."""
     owners = list(clients)
     seen = set()
@@ -321,7 +496,8 @@ async def _stress_chat(turn, pool, totals, daily, clients, rounds):
                     tenant, role = key
                     try:
                         question = _METRIC_QUESTION if kind == "total" else _FOLLOW_UP
-                        result = await turn(key, question, threads[i])
+                        with sample("A" if tenant == owners[0][0] else "B", start):
+                            result = await turn(key, question, threads[i])
                         ms = round((time.perf_counter() - start) * 1000, 1)
                         latencies.append(ms)
                         by_role[role].append(ms)
@@ -354,17 +530,141 @@ async def _stress_chat(turn, pool, totals, daily, clients, rounds):
                 stats = pool.get_stats()
                 assert not stats["requests_waiting"] and stats["pool_size"] <= pool.max_size
                 gc.collect()
-                def percentiles(values):
-                    return [sorted(values)[math.ceil(p * len(values))-1] for p in (.5, .95, .99)] if values else []
+                measured = report(f"{cycle + 1}-{size}-{kind}")
+                assert measured["complete"][0] == size
+                if not errors:
+                    for stage in ("checkout", "slot_wait", "execution", "formatting"):
+                        assert measured[stage][0] == size
                 print("STRESS", cycle+1, size, kind, "errors", len(errors), "s", round(elapsed, 3),
-                      "ms", percentiles(latencies), "lag", max(lags), "free", stats["pool_available"],
+                      "ms", _ranks(latencies), "lag", max(lags), "free", stats["pool_available"],
                       "blocks", sys.getallocatedblocks(), "role_p95",
-                      {r: percentiles(v)[1] for r, v in by_role.items() if v}, flush=True)
+                      {r: _ranks(v)[1] for r, v in by_role.items() if v}, flush=True)
                 failed += len(errors)
                 if errors:
                     print("STRESS failure counts", {label: errors.count(label) for label in set(errors)}, flush=True)
                     break
     assert failed == 0
+
+
+def _rss_kib():
+    """Current process resident memory, excluding PostgreSQL. No peak-RSS substitution."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD), ("faults", wintypes.DWORD),
+                        ("peak", ctypes.c_size_t), ("working", ctypes.c_size_t),
+                        ("other", ctypes.c_size_t * 6)]
+
+        info = Counters()
+        info.size = ctypes.sizeof(info)
+        if ctypes.windll.psapi.GetProcessMemoryInfo(wintypes.HANDLE(-1), ctypes.byref(info), info.size):
+            return info.working // 1024
+    elif sys.platform.startswith("linux"):
+        with open("/proc/self/statm") as stream:
+            return int(stream.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") // 1024
+    return None
+
+
+def _soak_process(cookies, totals, daily, width, offset, pairs, capacity):
+    # Spawn a fresh interpreter so each worker owns its event loop and pool.
+    return asyncio.run(_soak_worker(cookies, totals, daily, width, offset, pairs, capacity))
+
+
+async def _soak_worker(cookies, totals, daily, width, offset, pairs, capacity):
+    from app.api.auth_routes import get_settings_dep
+    from app.api.chat_routes import get_llm_router
+    from app.db.admission import CheckoutSlots
+    from app.main import create_app
+
+    settings = replace(get_settings(), cookie_secure=False, app_env="test", llm_mode="synthetic_pilot",
+                       groq_api_key="offline", llm_synthetic_tenants=frozenset(totals),
+                       max_explain_cost=1_000_000, max_plan_rows=1_000_000)
+    app = create_app()
+    router = FreeCloudLlmRouter(settings, transport=httpx.MockTransport(_scripted_provider))
+    app.dependency_overrides[get_settings_dep] = lambda: settings
+    app.dependency_overrides[get_llm_router] = lambda: router
+    async with AsyncExitStack() as stack:
+        state = await stack.enter_async_context(app.router.lifespan_context(app))
+        # Resize both limits before any connection is borrowed in this child.
+        pool = state["runtime_pool"]
+        if capacity != pool.max_size:
+            pool.resize(0, capacity)
+            state["checkout_slots"] = CheckoutSlots(capacity)
+        assert pool.max_size == state["checkout_slots"].capacity == capacity
+
+        async def worker(scope, receive, send):
+            scope["state"] = state.copy()
+            await app(scope, receive, send)
+
+        clients = {key: await stack.enter_async_context(httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=worker), base_url="https://testserver", cookies=jar))
+            for key, jar in cookies.items()}
+        owners = list(clients)
+        samples, rss = [], [_rss_kib()]
+
+        async def lane(index):
+            for pair in range(pairs):
+                key = owners[(index + offset + pair) % len(owners)]
+                tenant, role = key
+                thread = None
+                for question in (_METRIC_QUESTION, _FOLLOW_UP):
+                    start = time.perf_counter()
+                    reply = await clients[key].post("/api/v1/chat/stream", json={
+                        "question": question, "thread_id": thread,
+                    })
+                    result = _stream_events(reply)
+                    elapsed = (time.perf_counter() - start) * 1000
+                    assert result["data-provenance"]["data"]["can_export_csv"] == (role != "executive_viewer")
+                    if thread is None:
+                        assert _reconciles(result, totals[tenant])
+                        thread = result["finish"]["thread_id"]
+                        assert thread
+                    else:
+                        assert result["finish"]["thread_id"] == thread
+                        assert _daily_chart_matches(result, daily[tenant])
+                    samples.append(elapsed)
+                    if len(samples) % (width * pairs // 2) == 0:
+                        rss.append(_rss_kib())
+
+        began = time.perf_counter()
+        await asyncio.wait_for(asyncio.gather(*(lane(i) for i in range(width))), timeout=9 * pairs)
+        ended = time.perf_counter()
+        await asyncio.sleep(2)
+        gc.collect()
+        rss.append(_rss_kib())
+        slots = state["checkout_slots"]
+        stats = state["runtime_pool"].get_stats()
+        assert slots.available == slots.capacity and slots.waiting == 0
+        assert stats["pool_available"] == stats["pool_size"] <= capacity and not stats["requests_waiting"]
+        return began, ended, samples, rss
+
+
+async def _sustained_chat(clients, totals, daily):
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    cookies = {key: dict(client.cookies) for key, client in clients.items()}
+    extended = os.getenv("VAULTBI_TEST_SOAK") == "extended"
+    pairs = 100 if extended else 20
+    for count in (1, 2):
+        width = 24 // count
+        capacity = 8 // count if extended else 8
+        with ProcessPoolExecutor(count, mp_context=multiprocessing.get_context("spawn")) as executor:
+            workers = await asyncio.gather(*(asyncio.get_running_loop().run_in_executor(
+                executor, _soak_process, cookies, totals, daily, width, i * width, pairs, capacity
+            ) for i in range(count)))
+        assert max(w[0] for w in workers) < min(w[1] for w in workers)
+        duration = max(w[1] for w in workers) - min(w[0] for w in workers)
+        samples = [ms for w in workers for ms in w[2]]
+        assert len(samples) == 24 * pairs * 2
+        quarter = width * pairs // 2
+        p95 = [_ranks([ms for w in workers for ms in w[2][q*quarter:(q+1)*quarter]])[1] for q in range(4)]
+        print("SOAK", json.dumps(dict(workers=count, slots_per_worker=capacity, quarter_p95=p95,
+              requests=len(samples), seconds=round(duration, 2),
+              rps=round(len(samples) / duration, 2), ms=_ranks(samples), rss_kib=[w[3] for w in workers])),
+              flush=True)
 
 
 @pytest.mark.db
@@ -418,6 +718,18 @@ async def test_concurrent_pooled_chat(monkeypatch):
             active -= 1
 
     planner = FreeCloudLlmRouter(settings, transport=httpx.MockTransport(provider))
+    pool_size = int(os.getenv("VAULTBI_TEST_POOL_SIZE", "8"))
+    if pool_size not in (4, 8, 12):
+        raise ValueError("Use a test pool size of 4, 8 or 12")
+    if pool_size != 8:
+        from app.db.connection import runtime_pool
+
+        def sized_pool(url):
+            pool = runtime_pool(url)
+            pool.resize(0, pool_size)
+            return pool
+
+        monkeypatch.setattr("app.main.runtime_pool", sized_pool)
     monkeypatch.setenv("DEFAULT_TENANT_ID", str(tenants[0]))
     app = create_app()
     app.dependency_overrides[get_llm_router] = lambda: planner
@@ -444,6 +756,11 @@ async def test_concurrent_pooled_chat(monkeypatch):
         async def turn(key, question=_METRIC_QUESTION, thread=None):
             response = await clients[key].post("/api/v1/chat/stream", json={"question": question, "thread_id": thread})
             return _stream_events(response)
+
+        rounds = int(os.getenv("VAULTBI_STRESS_ROUNDS", "0"))
+        if rounds:
+            with _capacity_probe(state) as (sample, report):
+                await _planner_baseline(app, state, clients, turn, totals, sample, report)
 
         keys = list(names) * 2
         started = time.perf_counter()
@@ -479,8 +796,13 @@ async def test_concurrent_pooled_chat(monkeypatch):
         probes = await asyncio.gather(*(clients[keys[i % len(keys)]].get("/api/v1/chat/models")
                                         for i in range(50)))
         assert all(r.status_code == 200 for r in probes)
-        if rounds := int(os.getenv("VAULTBI_STRESS_ROUNDS", "0")):
-            await _stress_chat(turn, pool, totals, daily, clients, rounds)
+        if rounds:
+            with _capacity_probe(state) as (sample, report):
+                await _stress_chat(turn, pool, totals, daily, clients, rounds, sample, report)
+            if os.getenv("VAULTBI_TEST_RETENTION") == "1":
+                await _skew_and_retention(turn, totals, state)
+        if os.getenv("VAULTBI_TEST_SOAK") in ("1", "extended"):
+            await _sustained_chat(clients, totals, daily)
 
         previous_timeouts = app.state.metrics.snapshot()["stream"]["counts"]["timeout"]
         simulate_timeout = True
@@ -590,11 +912,28 @@ async def test_concurrent_pooled_chat(monkeypatch):
             while pool.get_stats()["pool_available"] != pool.max_size:
                 await asyncio.sleep(0.01)
 
+        # A full application queue fails immediately without borrowing a connection.
+        from app.db.admission import CheckoutSlots
+        limited = CheckoutSlots(1, max_waiting=1)
+        await limited.acquire()
+        waiter = asyncio.create_task(limited.acquire())
+        await asyncio.sleep(0)
+        with pytest.MonkeyPatch.context() as admission:
+            admission.setitem(state, "checkout_slots", limited)
+            rejected = await client.get("/api/v1/chat/models")
+            assert rejected.status_code == 503 and rejected.headers["Retry-After"] == "1"
+            assert app.state.metrics.snapshot()["database_checkout"]["last_outcome"] == "rejected"
+        limited.release()
+        await asyncio.wait_for(waiter, 1)
+        limited.release()
+        assert (await client.get("/api/v1/chat/models")).status_code == 200
+
         # Exercise both pre-header and mid-stream pool deadlines.
         busy, = await paused_batch(keys[:1])
         with ExitStack() as held:
             sessions = [held.enter_context(connect_runtime(pool)) for _ in range(pool.max_size)]
             for conn in sessions:
+                assert not conn.autocommit and conn.info.transaction_status.name == "IDLE"
                 same_login, *context = conn.execute("""
                     SELECT current_user=session_user, current_setting('app.tenant_id', true),
                            current_setting('app.user_id', true), current_setting('app.user_role', true)

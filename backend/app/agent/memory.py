@@ -195,6 +195,7 @@ def save_chat_message(
     user_role: AppRole, role: str, content_redacted: str, status: str,
     artifact_json: dict[str, Any] | None = None, audit_id: uuid.UUID | None = None,
     active_artifact_update: dict[str, Any] | None = None, context_generation: int = 0,
+    finish_lease: TurnLease | None = None,
 ) -> bool:
     with actor_transaction(conn, tenant_id, user_id, user_role):
         conn.execute(
@@ -210,6 +211,21 @@ def save_chat_message(
         )
         if not active_artifact_update:
             return False
+        if finish_lease is not None:
+            # Commit the completed message, context and token-checked release together.
+            updated = conn.execute(
+                """
+                UPDATE agent_core.chat_threads
+                SET active_artifact = %s::jsonb, updated_at = now(), turn_token = NULL, turn_until = NULL
+                WHERE thread_id = %s AND context_generation = %s AND turn_token = %s AND turn_until > now()
+                  AND tenant_id = %s AND user_id = %s AND access_role = %s
+                """,
+                (json.dumps(active_artifact_update), thread_id, context_generation, finish_lease.token,
+                 tenant_id, user_id, user_role),
+            )
+            if updated.rowcount != 1:
+                raise ThreadAccessError("The conversation changed. Please reload it.")
+            return True
         return conn.execute(
             """
             UPDATE agent_core.chat_threads SET active_artifact = %s::jsonb, updated_at = now()

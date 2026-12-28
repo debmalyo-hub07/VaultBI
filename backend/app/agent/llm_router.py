@@ -234,6 +234,10 @@ def build_cached_messages(
     return messages
 
 
+# Only the static response contract is shared. Messages stay request-local.
+_PLAN_SCHEMA = _PlanResponse.model_json_schema()
+
+
 class FreeCloudLlmRouter:
     """Make one Groq planning call for an explicitly enabled synthetic tenant."""
 
@@ -297,7 +301,7 @@ class FreeCloudLlmRouter:
             "max_completion_tokens": 2048,
             "response_format": {
                 "type": "json_schema",
-                "json_schema": {"name": "vaultbi_plan", "strict": True, "schema": _PlanResponse.model_json_schema()},
+                "json_schema": {"name": "vaultbi_plan", "strict": True, "schema": _PLAN_SCHEMA},
             },
         }
 

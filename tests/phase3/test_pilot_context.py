@@ -79,7 +79,19 @@ def test_worker_turn_lease_conflict_expiry_and_stale_release():
             second.acquire(right, SimpleNamespace(tenant_id=tenant, user_id=peer, role=user.role))
         with actor_transaction(left, tenant, owner, user.role):
             left.execute("UPDATE agent_core.chat_threads SET turn_until=now() - interval '1 second' WHERE thread_id=%s", (tid,))
+        with pytest.raises(ThreadAccessError):
+            save_chat_message(left, thread_id=tid, role="assistant", status="completed",
+                              content_redacted="expired", active_artifact_update={"version": 1},
+                              finish_lease=first, **actor)
         second.acquire(right, user)
+        # A stale response cannot persist its message or clear the new owner's token.
+        with pytest.raises(ThreadAccessError):
+            save_chat_message(left, thread_id=tid, role="assistant", status="completed",
+                              content_redacted="stale", active_artifact_update={"version": 1},
+                              finish_lease=first, **actor)
+        with actor_transaction(left, tenant, owner, user.role):
+            assert left.execute("SELECT count(*) FROM agent_core.chat_messages WHERE thread_id = %s",
+                                (tid,)).fetchone()[0] == 0
         first.release(left, user)
         with pytest.raises(ThreadAccessError):
             first.acquire(left, user, renew=True)

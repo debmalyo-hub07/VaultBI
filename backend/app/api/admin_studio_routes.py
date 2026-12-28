@@ -35,7 +35,11 @@ def operational_metrics(request: Request, response: Response, admin: Authenticat
     if admin.tenant_id != request.app.state.settings.default_tenant_id:
         raise HTTPException(403, "Administrator access required.")
     response.headers["Cache-Control"] = "private, no-store"
-    return request.app.state.metrics.snapshot(getattr(request.state, "runtime_pool", None))
+    # Slot waiters have not yet joined the driver queue.
+    slots = getattr(request.state, "checkout_slots", None)
+    return request.app.state.metrics.snapshot(
+        getattr(request.state, "runtime_pool", None), queued=getattr(slots, "waiting", 0),
+    )
 
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,98}[a-z0-9]$")

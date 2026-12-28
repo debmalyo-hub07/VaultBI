@@ -497,3 +497,91 @@ async def test_stream_interrupt_and_recovery(records):
     assert row["rates"]["failure"] == 0.5 and row["recovery_age_s"] is not None
     assert data["http_total"] == row["total"] == 4
     assert "private-marker" not in str(data) + str(records())
+
+
+@pytest.mark.asyncio
+async def test_checkout_fairness_overload_and_cancellation():
+    from psycopg_pool import TooManyRequests
+    from app.db.admission import CheckoutSlots
+
+    slots = CheckoutSlots(1, max_waiting=3)
+    await slots.acquire()
+    a, b = uuid.uuid4(), uuid.uuid4()
+    tasks = [asyncio.create_task(slots.acquire(key)) for key in (a, a, b)]
+    await asyncio.sleep(0)
+    assert slots.waiting == 3
+    with pytest.raises(TooManyRequests):
+        await slots.acquire()
+    # One more returning turn may queue, but the reserve is bounded too.
+    extra = asyncio.create_task(slots.acquire(a))
+    await asyncio.sleep(0)
+    with pytest.raises(TooManyRequests):
+        await slots.acquire(b)
+    extra.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await extra
+    slots.release()
+    await asyncio.wait_for(tasks[0], 1)
+    assert not tasks[1].done()
+    slots.release()
+    await asyncio.wait_for(tasks[2], 1)
+    assert not tasks[1].done()
+    # Cancel the second A ticket after handoff. The next B ticket must inherit its slot.
+    pending = asyncio.create_task(slots.acquire(b))
+    await asyncio.sleep(0)
+    slots.release()
+    tasks[1].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tasks[1]
+    await asyncio.wait_for(pending, 1)
+    slots.release()
+    assert slots.waiting == 0 and slots.available == 1
+    with pytest.raises(ValueError):
+        slots.release()
+
+
+@pytest.mark.asyncio
+async def test_new_checkouts_alternate_with_all_returning_workspaces():
+    from app.db.admission import CheckoutSlots
+
+    a, b, c = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    slots = CheckoutSlots(1)
+    await slots.acquire()
+    keys = (a, a, b, c, None, None, None, None)
+    tasks = [asyncio.create_task(slots.acquire(key)) for key in keys]
+    await asyncio.sleep(0)
+    for index in (4, 0, 5, 2, 6, 3, 7, 1):
+        slots.release()
+        await asyncio.wait_for(tasks[index], 1)
+    slots.release()
+    assert slots.available == 1 and slots.waiting == 0
+
+
+def test_driver_and_checkout_waiters_are_both_counted():
+    from types import SimpleNamespace
+    from app.metrics import Metrics
+
+    pool = SimpleNamespace(max_size=8, get_stats=lambda: {
+        "pool_size": 8, "pool_available": 0, "requests_waiting": 2,
+    })
+    assert Metrics().snapshot(pool, queued=3)["pool"]["waiting"] == 5
+
+
+@pytest.mark.asyncio
+async def test_checkout_cancel_before_handoff_and_timeout():
+    from app.db.admission import CheckoutSlots
+
+    slots = CheckoutSlots(1)
+    await slots.acquire()
+    ticket = asyncio.create_task(slots.acquire())
+    await asyncio.sleep(0)
+    ticket.cancel()
+    slots.release()
+    with pytest.raises(asyncio.CancelledError):
+        await ticket
+    await slots.acquire()
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(slots.acquire(), .01)
+    assert slots.waiting == 0
+    slots.release()
+    assert slots.available == 1
