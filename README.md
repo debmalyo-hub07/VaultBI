@@ -209,22 +209,51 @@ independent liveness and readiness probes for outage detection.
 
 Open **Admin > Diagnostics** at /admin/diagnostics. Refresh manually or
 choose 15, 30 or 60 seconds. Hidden tabs pause polling. Each refresh can
-reach a different worker and contributes to traffic. The dashboard flags
+reach a different worker. The dashboard flags
 pool waiters, at least 90% pool usage, and the latest unsuccessful
 (non-cancelled) outcome within five minutes. P95 advisories require 20
 samples and use local pilot thresholds of 2 seconds for API requests,
 250 ms for checkout and 5 seconds for providers. These are review prompts,
 not service guarantees. The latency window can include older observations.
 
-Each API worker keeps five fixed series in memory. Counts and rates cover the
+Each worker reports nine fixed series. The application API series excludes
+the registered health probes (/livez, /healthz, /readyz) and the metrics
+endpoint, including denied reads. These requests retain their request IDs,
+logs and separate outcome and latency statistics. Unknown routes remain in
+application traffic. The HTTP total is the sum of the application, health
+and diagnostics request counts from the same snapshot. A metrics request
+appears only after it finishes. The application failure rate divides failures
+and timeouts by all application requests, including rejections and cancellations.
+
+Diagnostics database checkouts are measured separately from application
+checkouts. Neither checkout count adds to HTTP volume. The pool gauge
+continues to show physical usage, including active diagnostics connections.
+Deploy the API before the dashboard because the dashboard validates the
+traffic series, incident metadata and combined HTTP total.
+
+Incident history shows up to 16 events per series from the five minutes
+before the snapshot, newest first. Only fixed outcomes and timestamps are
+retained. A separate last failure survives history expiry and eviction.
+Failures, timeouts and interruptions reset recovery. The first subsequent
+success in the same series marks recovery. Rejections, rate limits and
+cancellations cannot clear a failure. Recovery does not establish overall
+service health. UTC times identify events and monotonic clocks measure age.
+The dashboard flags idle series and snapshots five minutes old.
+
+Stream outcomes distinguish errors delivered inside HTTP 200 responses,
+including model timeouts, from transport completion. Missing final response
+frames count as interruptions unless explicitly cancelled. Stream counts
+overlap application requests and never increase the HTTP total.
+
+Counts and rates cover the
 worker lifetime. P50, P95 and P99 use nearest ranks from the latest 1,024
 completed observations in each series. Empty rates and percentiles are null.
-Rates are fractions of all observations. Failures include timeouts, rejections
+Rates are fractions of all observations. Failures include timeouts and interruptions, rejections
 include rate limits, and cancellations have their own count. The last outcome
 and its age describe observed traffic. No provider polling, persistence or
 cross-worker aggregation occurs. Restarting the process clears the series.
 
-- API duration includes streaming and background work. An HTTP success records
+- Application API duration includes streaming and background work. An HTTP success records
   transport completion even when an SSE payload reports a business error.
 - Database checkout timing includes the asynchronous slot wait and runtime
   login validation. Pool utilization divides unavailable connections by maximum

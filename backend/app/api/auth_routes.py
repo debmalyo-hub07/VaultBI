@@ -20,7 +20,7 @@ from fastapi.concurrency import contextmanager_in_threadpool
 from psycopg_pool import PoolTimeout
 from pydantic import AwareDatetime, BaseModel, EmailStr, Field
 
-from app.metrics import Service, measure
+from app.metrics import Service, http_service, measure
 from app.auth import access_history, admin_security, passwords, workspace_invites
 from app.auth.account_access import (
     change_membership, confirm_admin_password,
@@ -66,7 +66,8 @@ def get_otp_sender_dep(settings: Settings = Depends(get_settings_dep)) -> EmailO
 async def checkout_runtime(
     request: Request, scope: ExitStack, validate: Callable[[psycopg.Connection], None] | None = None,
 ) -> psycopg.Connection:
-    with measure(Service.CHECKOUT):
+    service = Service.DIAGNOSTICS_CHECKOUT if http_service(request.scope) == Service.DIAGNOSTICS else Service.CHECKOUT
+    with measure(service):
         return await _checkout_runtime(request, scope, validate)
 
 

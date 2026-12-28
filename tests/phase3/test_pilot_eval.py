@@ -482,11 +482,15 @@ async def test_concurrent_pooled_chat(monkeypatch):
         if rounds := int(os.getenv("VAULTBI_STRESS_ROUNDS", "0")):
             await _stress_chat(turn, pool, totals, daily, clients, rounds)
 
+        previous_timeouts = app.state.metrics.snapshot()["stream"]["counts"]["timeout"]
         simulate_timeout = True
         failures = await asyncio.gather(*(turn(k) for k in names))
         assert all(f["data-safety-gate"]["data"]["code"] == "timeout"
                    and "data-visualization" not in f for f in failures)
         simulate_timeout = False
+        stream = app.state.metrics.snapshot()["stream"]
+        assert stream["counts"]["timeout"] == previous_timeouts + len(names)
+        assert stream["recovery_age_s"] is None
 
         async def paused_batch(batch, thread_map=None):
             nonlocal target
@@ -607,6 +611,8 @@ async def test_concurrent_pooled_chat(monkeypatch):
         assert all(_reconciles(r, totals[k[0]]) for k, r in zip(names, recovered))
 
         metrics_path = "/api/v1/admin/operations/metrics"
+        before_poll = app.state.metrics.snapshot()
+        assert before_poll["stream"]["recovery_age_s"] is not None
         for (tenant, role), caller in clients.items():
             response = await caller.get(metrics_path)
             if tenant == tenants[0] and role == "admin":
@@ -622,6 +628,12 @@ async def test_concurrent_pooled_chat(monkeypatch):
             else:
                 assert response.status_code in (401, 403)
                 assert "latency_ms" not in response.text
+
+        after_poll = app.state.metrics.snapshot()
+        for key in ("api", "database_checkout"):
+            assert after_poll[key]["counts"] == before_poll[key]["counts"]
+        assert after_poll["diagnostics"]["total"] - before_poll["diagnostics"]["total"] == len(clients)
+        assert after_poll["diagnostics_checkout"]["total"] > before_poll["diagnostics_checkout"]["total"]
 
         pending = await paused_batch(names)
         try:
