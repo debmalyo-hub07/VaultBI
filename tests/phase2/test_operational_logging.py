@@ -557,6 +557,24 @@ async def test_new_checkouts_alternate_with_all_returning_workspaces():
     assert slots.available == 1 and slots.waiting == 0
 
 
+@pytest.mark.asyncio
+async def test_deep_checkout_queue_bounds_new_bursts_and_rotates_returns():
+    from app.db.admission import CheckoutSlots
+
+    slots = CheckoutSlots(1)
+    await slots.acquire()
+    a, b = uuid.uuid4(), uuid.uuid4()
+    keys = [a, a, b] + [None] * 8
+    tasks = [asyncio.create_task(slots.acquire(key)) for key in keys]
+    await asyncio.sleep(0)
+    # Even a deep new queue must give each returning workspace a turn.
+    for index in (3, 0, 4, 2, 5, 1, 6, 7, 8, 9, 10):
+        slots.release()
+        await asyncio.wait_for(tasks[index], 1)
+    slots.release()
+    assert slots.available == 1 and slots.waiting == 0
+
+
 def test_driver_and_checkout_waiters_are_both_counted():
     from types import SimpleNamespace
     from app.metrics import Metrics
