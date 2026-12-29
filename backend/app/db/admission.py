@@ -8,7 +8,7 @@ from psycopg_pool import TooManyRequests
 
 
 class CheckoutSlots:
-    """Alternate new and returning traffic, rotating workspaces within returns."""
+    """Bound consecutive admissions and rotate workspaces within returns."""
 
     def __init__(self, capacity: int, max_waiting: int = 128):
         if capacity < 1 or max_waiting < 1:
@@ -18,7 +18,7 @@ class CheckoutSlots:
         self.waiting = 0
         self._new: deque[asyncio.Future] = deque()
         self._returns: OrderedDict[UUID, deque[asyncio.Future]] = OrderedDict()
-        self._prefer_new = True
+        self._new_streak = 0
 
     async def acquire(self, workspace: UUID | None = None):
         if self.available:
@@ -45,10 +45,15 @@ class CheckoutSlots:
                     del self._returns[workspace]
             raise
 
+    def _arrival_limit(self, arrivals: int) -> int:
+        # Strict alternation bounds waits for authenticated returns under load.
+        return 1
+
     def release(self):
         while self._new or self._returns:
-            # The share for new arrivals must not shrink as more tenants join.
-            new = bool(self._new) and (self._prefer_new or not self._returns)
+            # Never let more than two new tickets pass a waiting return.
+            arrivals = len(self._new)
+            new = bool(arrivals) and (not self._returns or self._new_streak < self._arrival_limit(arrivals))
             if new:
                 ticket = self._new.popleft()
             else:
@@ -58,7 +63,7 @@ class CheckoutSlots:
                     self._returns[workspace] = queue
             self.waiting -= 1
             if not ticket.cancelled():
-                self._prefer_new = not new
+                self._new_streak = min(2, self._new_streak + 1) if new else 0
                 ticket.set_result(None)
                 return
         if self.available == self.capacity:
