@@ -1,9 +1,11 @@
 """Offline backup rehearsal. Only generated databases in a disposable loopback cluster."""
 
+import json
 import os
 import secrets
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 
@@ -36,7 +38,9 @@ def test_invalid_archive_rejected_before_connect(tmp_path, monkeypatch):
     monkeypatch.setattr(psycopg, "connect", lambda **kw: pytest.fail("unexpected connection"))
     path = tmp_path / "broken.vbi"
     key = Fernet.generate_key()
-    for content in [b"", b"truncated", Fernet(key).encrypt(b"wrong format")]:
+    for content in [b"", b"truncated", Fernet(key).encrypt(b"wrong format"),
+                    Fernet(key).encrypt(recovery.FORMAT + b"[]\nPGDMP"),
+                    Fernet(key).encrypt(recovery.FORMAT + b"{\nPGDMP")]:
         path.write_bytes(content)
         with pytest.raises(recovery.RecoveryError):
             recovery.restore(_dummy_dsn(), path, key)
@@ -98,6 +102,91 @@ def source(isolate_database_connections):
             yield operator, dsn
         finally:
             operator.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+
+
+@pytest.mark.db
+def test_inventory_cli_reproducible_private_and_sensitive_to_drift(source, tmp_path, monkeypatch, capsys):
+    _, dsn = source
+    path = tmp_path / "baseline.json"
+    monkeypatch.setenv("VAULTBI_TEST_DATABASE_URL", dsn)
+    monkeypatch.delenv("VAULTBI_BACKUP_KEY", raising=False)
+
+    def command(action):
+        monkeypatch.setattr(sys, "argv", ["recovery", action, str(path)])
+        return recovery.main()
+
+    assert command("inventory") == 0
+    original = path.read_bytes()
+    report = json.loads(original)
+    assert len(report["migrations"]) == 17
+    assert len(report["schemas"]) == 7 and len(report["groups"]) == 8
+    assert command("compare") == 0
+    with pytest.raises(SystemExit) as error:
+        command("inventory")
+    assert error.value.code == 2
+    with psycopg.connect(dsn) as conn:
+        conn.execute("UPDATE auth_core.users SET display_name='private-marker'")
+    assert command("compare") == 0
+    with psycopg.connect(dsn) as conn:
+        conn.execute("GRANT DELETE ON auth_core.users TO bi_exec_role")
+    with pytest.raises(SystemExit) as error:
+        command("compare")
+    assert error.value.code == 2
+    with psycopg.connect(dsn) as conn:
+        conn.execute("REVOKE DELETE ON auth_core.users FROM bi_exec_role")
+        conn.execute("ALTER TABLE auth_core.users ADD COLUMN private_marker text")
+    with pytest.raises(SystemExit):
+        command("compare")
+    assert path.read_bytes() == original
+    out, err = capsys.readouterr()
+    assert err.count("Inventory differs") == 2
+    for value in (recovery._local(dsn)["password"], "private-marker", "private_marker", "user1@example.test"):
+        assert value not in out + err + original.decode()
+
+
+@pytest.mark.db
+def test_inventory_external_dependencies_and_migration_mismatch(source):
+    from app.db.migrate import MigrationError
+
+    _, dsn = source
+    baseline = recovery.inventory(dsn)
+    with psycopg.connect(dsn) as conn:
+        conn.execute("CREATE TABLE public.unarchived_dependency(id int)")
+    assert recovery.inventory(dsn)["ddl"] != baseline["ddl"]
+    with psycopg.connect(dsn) as conn:
+        conn.execute("DROP TABLE public.unarchived_dependency")
+        conn.execute("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO bi_exec_role")
+    assert recovery.inventory(dsn)["ddl"] != baseline["ddl"]
+    with psycopg.connect(dsn) as conn:
+        conn.execute("UPDATE vaultbi_migrations.history SET checksum=repeat('0',64) WHERE version=1")
+    with pytest.raises(MigrationError, match="history mismatch"):
+        recovery.inventory(dsn)
+
+
+@pytest.mark.db
+def test_role_drift_blocks_restore_before_creation(source, tmp_path):
+    operator, dsn = source
+    path = tmp_path / "snapshot.vbi"
+    key = Fernet.generate_key()
+    recovery.backup(dsn, path, key)
+    before = operator.execute("SELECT datname FROM pg_database ORDER BY 1").fetchall()
+    role = sql.Identifier("drill_" + uuid.uuid4().hex)
+    operator.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(role))
+    try:
+        with pytest.raises(recovery.RecoveryError, match="role inventory"):
+            recovery.restore(dsn, path, key)
+        assert operator.execute("SELECT datname FROM pg_database ORDER BY 1").fetchall() == before
+    finally:
+        operator.execute(sql.SQL("DROP ROLE {}").format(role))
+    for change in ("ALTER ROLE bi_exec_role LOGIN", "ALTER ROLE bi_exec_role BYPASSRLS",
+                   "ALTER ROLE bi_exec_role RENAME TO missing_group",
+                   "REVOKE bi_exec_role FROM vaultbi_api",
+                   "GRANT ledger_owner TO vaultbi_api"):
+        with psycopg.connect(dsn) as conn:
+            conn.execute(change)
+            with pytest.raises(recovery.RecoveryError, match="role"):
+                recovery._role_digest(conn)
+            conn.rollback()
 
 
 @pytest.mark.db
@@ -195,6 +284,13 @@ def test_incomplete_dump_rolls_back_and_cluster_mismatch_stops_before_creation(s
     body = cipher.decrypt(path.read_bytes())
     manifest, _, dump = body[len(recovery.FORMAT):].partition(b"\n")
     before = operator.execute("SELECT datname FROM pg_database ORDER BY 1").fetchall()
+    legacy = json.loads(manifest)
+    del legacy["roles"]
+    path.write_bytes(cipher.encrypt(recovery.FORMAT + json.dumps(legacy).encode() + b"\n" + dump))
+    assert recovery._read(path, key)[0] == legacy
+    with pytest.raises(recovery.RecoveryError, match="role inventory"):
+        recovery.restore(dsn, path, key)
+    assert operator.execute("SELECT datname FROM pg_database ORDER BY 1").fetchall() == before
     # Authenticated container, but the embedded custom-format dump ends prematurely.
     path.write_bytes(cipher.encrypt(recovery.FORMAT + manifest + b"\n" + dump[:64]))
     with pytest.raises(recovery.RecoveryError, match="pg_restore failed"):
