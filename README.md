@@ -389,7 +389,17 @@ Use a trusted, disposable PostgreSQL 18 cluster on `127.0.0.1` with matching Pos
 
 For the automated drill, set `PYTHON_DOTENV_DISABLED=1` and supply `VAULTBI_TEST_DATABASE_URL` through the process environment. Include only an explicit operator username, password, IPv4 loopback host, port and a database named `vaultbi_test` or `vaultbi_test_<suffix>`. Use the same isolated test cluster setup as the backend suite. Run `python -m pytest tests/phase1/test_recovery.py -q -rs -s`. Confirm the database cases ran. They skip when the test database or required client tools are unavailable. Tests create their own key, source and recovery databases and clean up the databases afterwards.
 
-On Linux with Docker, `bash tests/run-codespaces-rollout.sh mock` runs the full synthetic suite. It uses the disposable PostgreSQL 18 container for both client utilities, regardless of the host client version. The runner requires both migration and recovery test files and sets `VAULTBI_REQUIRE_RECOVERY=1` so missing or incompatible clients fail the rehearsal. To enforce the same client checks during a direct pytest run, set this flag and supply the isolated test database above.
+On Linux with Docker, `bash tests/run-codespaces-rollout.sh mock` runs the standard synthetic suite. It uses the disposable PostgreSQL 18 container for both client utilities, regardless of the host client version. The runner requires both migration and recovery test files and sets `VAULTBI_REQUIRE_RECOVERY=1` so missing or incompatible clients fail the rehearsal. To enforce the same client checks during a direct pytest run, set this flag and supply the isolated test database above. Run the six independent recovery tests separately using native local PostgreSQL 18 tools.
+
+Before a drill, follow the [recovery inventory checklist](docs/recovery-inventory.md). Generate a reference on a clean, independently reviewed synthetic installation. With the same release and client tools, compare the candidate against that protected reference. These read-only database checks need no backup key.
+
+```bash
+python -m app.db.recovery inventory ../private/reference.json
+# Point VAULTBI_TEST_DATABASE_URL at the candidate disposable database before comparison.
+python -m app.db.recovery compare ../private/reference.json
+```
+
+For a complete source outage rehearsal, use the [independent cluster drill](docs/independent-recovery.md). This opt-in suite launches its own disposable servers. The ordinary restore command continues to require the original cluster and now rejects archives missing a role fingerprint. Keep older archives and their matching release available for isolated review.
 
 For manual operator use, first migrate the synthetic source and load fixtures. Set `VAULTBI_BACKUP_KEY` in the operator process to a fresh Fernet key from `cryptography.fernet.Fernet.generate_key()`. Store the key separately in a secret manager. Keep it out of commands, application settings, repository files and logs. A lost key makes the backup unusable. Use an existing private directory outside the checkout and a new filename each time.
 

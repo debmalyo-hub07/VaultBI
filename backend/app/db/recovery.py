@@ -43,19 +43,28 @@ def _local(dsn: str) -> dict[str, str]:
     return dict(params, hostaddr="127.0.0.1", sslmode="disable", connect_timeout="5")
 
 
-def _tool(name: str, params: dict, *args: str, data: bytes | None = None) -> bytes:
+def _client(name: str) -> tuple[str, dict, str]:
     binary = shutil.which(name)
     if not binary:
         raise RecoveryError(f"Install PostgreSQL 18 client tool {name}.")
     env = {k: v for k, v in os.environ.items()
            if k.upper() in {"PATH", "SYSTEMROOT", "TEMP", "TMP", "WINDIR", "LANG", "LC_ALL"}}
-    env.update(PGPASSWORD=params["password"], PGHOSTADDR="127.0.0.1", PGSSLMODE="disable",
-               PGCONNECT_TIMEOUT="5")
     try:
         version = subprocess.run([binary, "--version"], env=env, capture_output=True,
                                  check=True, timeout=10).stdout
-        if b"(PostgreSQL) 18." not in version:
+        match = re.match(rb"\w+ \(PostgreSQL\) (18\.\d+)\b", version)
+        if not match:
             raise RecoveryError(f"PostgreSQL 18 {name} required.")
+        return binary, env, match[1].decode()
+    except (subprocess.SubprocessError, OSError):
+        raise RecoveryError(f"Cannot verify {name} version.") from None
+
+
+def _tool(name: str, params: dict, *args: str, data: bytes | None = None) -> bytes:
+    binary, env, _ = _client(name)
+    env.update(PGPASSWORD=params["password"], PGHOSTADDR="127.0.0.1", PGSSLMODE="disable",
+               PGCONNECT_TIMEOUT="5")
+    try:
         result = subprocess.run(
             [binary, "--no-password", "--host=127.0.0.1", "--port", params["port"],
              "--username", params["user"], "--dbname", params["dbname"], *args],
@@ -72,7 +81,7 @@ def _cluster(conn) -> int:
     return conn.execute("SELECT system_identifier FROM pg_control_system()").fetchone()[0]
 
 
-def _inventory(conn) -> dict:
+def _prepare(conn) -> None:
     from app.db.migrate import apply_migrations
 
     # Use deterministic text output on both connections and never return raw rows.
@@ -82,6 +91,97 @@ def _inventory(conn) -> dict:
     conn.execute("SET LOCAL row_security = off")
     if apply_migrations(conn, preview=True):
         raise RecoveryError("Pending migrations. Use the matching fully migrated release.")
+
+
+GROUPS = {"ledger_owner", "bi_view_owner", "bi_readonly_role", "bi_exec_role",
+          "vaultbi_api", "bi_admin_role", "bi_finance_role", "bi_compliance_role"}
+
+
+def _digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _role_digest(conn) -> str:
+    # Include indirect membership paths on the disposable cluster. Never query passwords.
+    roles = conn.execute("""
+        SELECT rolname, rolsuper, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication,
+               rolbypassrls, rolinherit, rolconnlimit, rolconfig, extract(epoch from rolvaliduntil)::text
+        FROM pg_catalog.pg_roles WHERE rolname !~ '^pg_' ORDER BY rolname COLLATE "C"
+    """).fetchall()
+    groups = [row for row in roles if row[0] in GROUPS]
+    if len(groups) != len(GROUPS) or any(any(row[1:7]) for row in groups):
+        raise RecoveryError("Missing or privileged VaultBI group role.")
+    memberships = conn.execute("""
+        SELECT parent.rolname, child.rolname, grantor.rolname,
+               m.admin_option, m.inherit_option, m.set_option
+        FROM pg_catalog.pg_auth_members m
+        JOIN pg_catalog.pg_roles parent ON parent.oid=m.roleid
+        JOIN pg_catalog.pg_roles child ON child.oid=m.member
+        JOIN pg_catalog.pg_roles grantor ON grantor.oid=m.grantor
+        ORDER BY 1,2,3
+    """).fetchall()
+    expected = {"bi_admin_role", "bi_finance_role", "bi_compliance_role", "bi_exec_role"}
+    actual = {parent for parent, child, _, admin, inherit, can_set in memberships
+              if child == "vaultbi_api" and not admin and not inherit and can_set}
+    edges = [(parent, child, admin, inherit, can_set)
+             for parent, child, _, admin, inherit, can_set in memberships if child in GROUPS]
+    if actual != expected or len(edges) != len(expected):
+        raise RecoveryError("Unexpected VaultBI role membership.")
+    return _digest([roles, memberships])
+
+
+def _backend_digest() -> str:
+    root = Path(__file__).resolve().parents[1]
+    return _digest({path.relative_to(root).as_posix():
+                    hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+                    for path in root.rglob("*.py")})
+
+
+def inventory(dsn: str) -> dict:
+    """Compare against a separately provisioned, reviewed synthetic reference."""
+    params = _local(dsn)
+    clients = {name: _client(name)[2] for name in ("pg_dump", "pg_restore")}
+    with psycopg.connect(**params) as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        _cluster(conn)
+        _prepare(conn)
+        roles = _role_digest(conn)
+        history = conn.execute("""
+            SELECT version, filename, checksum FROM vaultbi_migrations.history ORDER BY version
+        """).fetchall()
+        database = conn.execute("""
+            SELECT pg_encoding_to_char(encoding), datlocprovider, datcollate, datctype,
+                   datlocale, datcollversion, pg_get_userbyid(datdba), datacl::text
+            FROM pg_database WHERE datname=current_database()
+        """).fetchone()
+        settings = conn.execute("""
+            SELECT pg_get_userbyid(setrole), setconfig FROM pg_db_role_setting
+            WHERE setdatabase=(SELECT oid FROM pg_database WHERE datname=current_database())
+            ORDER BY 1
+        """).fetchall()
+        extensions = conn.execute("""
+            SELECT extname, extversion, nspname FROM pg_extension
+            JOIN pg_namespace ON extnamespace=pg_namespace.oid ORDER BY 1
+        """).fetchall()
+        snapshot = conn.execute("SELECT pg_export_snapshot()").fetchone()[0]
+        # Compare the entire disposable database, including global default grants
+        # and dependencies outside the archive. Never persist the SQL text.
+        ddl = _tool("pg_dump", params, "--schema-only", "--snapshot", snapshot)
+        ddl = ddl.replace(b"\r\n", b"\n")
+        guards = re.findall(rb"^\\(un)?restrict ([A-Za-z0-9]+)$", ddl, re.M)
+        if len(guards) != 2 or guards[0][0] or guards[1] != (b"un", guards[0][1]):
+            raise RecoveryError("Incomplete schema inventory.")
+        ddl = re.sub(rb"^\\(?:un)?restrict [A-Za-z0-9]+$", b"", ddl, flags=re.M)
+        return {"format": 1, "backend": _backend_digest(),
+                "server": conn.info.server_version, "clients": clients,
+                "schemas": sorted(SCHEMAS), "groups": sorted(GROUPS),
+                "migrations": [list(row) for row in history], "roles": roles,
+                "database": _digest([database, settings]), "extensions": _digest(extensions),
+                "ddl": hashlib.sha256(ddl).hexdigest()}
+
+
+def _inventory(conn) -> dict:
+    _prepare(conn)
     relations = conn.execute("""
         SELECT n.nspname, c.relname, c.relkind, pg_get_userbyid(c.relowner),
                c.relrowsecurity, c.relforcerowsecurity,
@@ -153,7 +253,13 @@ def _read(path: Path, key: bytes) -> tuple[dict, bytes]:
     header, _, dump = payload.removeprefix(FORMAT).partition(b"\n")
     if not payload.startswith(FORMAT) or not dump.startswith(b"PGDMP"):
         raise RecoveryError("Invalid backup format.")
-    return json.loads(header), dump
+    try:
+        manifest = json.loads(header)
+    except (ValueError, RecursionError):
+        raise RecoveryError("Invalid backup manifest.") from None
+    if not isinstance(manifest, dict) or type(manifest.get("cluster")) is not int:
+        raise RecoveryError("Invalid backup manifest.")
+    return manifest, dump
 
 
 def backup(dsn: str, path: Path, key: bytes) -> None:
@@ -163,7 +269,8 @@ def backup(dsn: str, path: Path, key: bytes) -> None:
         raise RecoveryError("Choose a new .vbi file.")
     with psycopg.connect(**params) as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        manifest = {"cluster": _cluster(conn), "inventory": _inventory(conn)}
+        manifest = {"cluster": _cluster(conn), "inventory": _inventory(conn),
+                    "roles": _role_digest(conn)}
         snapshot = conn.execute("SELECT pg_export_snapshot()").fetchone()[0]
         dump = _tool("pg_dump", params, "--format=custom", "--snapshot", snapshot,
                      *(f"--schema={schema}" for schema in SCHEMAS))
@@ -196,12 +303,16 @@ def restore(dsn: str, path: Path, key: bytes) -> str:
     with psycopg.connect(**params, autocommit=True) as admin:
         if _cluster(admin) != manifest["cluster"]:
             raise RecoveryError("Restore requires the original disposable cluster with its roles.")
+        if not isinstance(manifest.get("inventory"), dict):
+            raise RecoveryError("Invalid backup inventory.")
+        if manifest.get("roles") != _role_digest(admin):
+            raise RecoveryError("Missing or changed cluster role inventory. Review the backup release.")
         admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(ident))
         try:
             admin.execute(sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(ident))
             _tool("pg_restore", target, "--single-transaction", "--exit-on-error", data=dump)
             with psycopg.connect(**target) as conn:
-                if _inventory(conn) != manifest["inventory"]:
+                if _inventory(conn) != manifest["inventory"] or _role_digest(conn) != manifest["roles"]:
                     raise RecoveryError("Restored records or permissions differ from the snapshot.")
         except BaseException:
             admin.execute(sql.SQL("DROP DATABASE {}").format(ident))
@@ -211,10 +322,22 @@ def restore(dsn: str, path: Path, key: bytes) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["backup", "verify", "restore"])
+    parser.add_argument("action", choices=["backup", "verify", "restore", "inventory", "compare"])
     parser.add_argument("path", type=Path)
     args = parser.parse_args()
     try:
+        if args.action in ("inventory", "compare"):
+            current = inventory(os.environ["VAULTBI_TEST_DATABASE_URL"])
+            if args.action == "inventory":
+                with args.path.open("x", encoding="utf-8") as stream:
+                    json.dump(current, stream, indent=2, sort_keys=True)
+                print("Synthetic inventory saved. Review independently before using as a baseline.")
+            else:
+                reference = json.loads(args.path.read_text(encoding="utf-8"))
+                if not isinstance(reference, dict) or _digest(reference) != _digest(current):
+                    raise RecoveryError("Inventory differs from the reviewed baseline.")
+                print("Synthetic inventory matches the reference.")
+            return 0
         key = os.environ["VAULTBI_BACKUP_KEY"].encode()
         if args.action == "verify":
             _read(args.path, key)
